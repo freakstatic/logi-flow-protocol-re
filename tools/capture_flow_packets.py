@@ -6,8 +6,8 @@ Use this when you already have a valid session key from a previous
 capture_flow_session.py run and only need fresh traffic to decrypt.
 
 Usage:
-  python tools/capture_flow_packets.py --peer 192.168.7.27 --name live_test
-  python tools/capture_flow_packets.py --peer 192.168.7.27 --name live_test --duration 60
+  python tools/capture_flow_packets.py --peer 192.168.1.20 --name live_test
+  python tools/capture_flow_packets.py --peer 192.168.1.20 --name live_test --duration 60
 
 Output:
   captures/<name>/<name>.pcapng
@@ -78,13 +78,15 @@ def auto_interface(dumpcap: str) -> str:
 
     lines = result.stdout.splitlines()
     for line in lines:
-        if "Wi-Fi" in line or "WiFi" in line:
-            return line.split(".", 1)[0].strip()
+        token = line.split(".", 1)[0].strip()
+        if token.isdigit() and ("Wi-Fi" in line or "WiFi" in line):
+            return token
 
     ignored = ("loopback", "bluetooth", "npcap", "local area connection*")
     for line in lines:
-        if not any(word in line.lower() for word in ignored):
-            return line.split(".", 1)[0].strip()
+        token = line.split(".", 1)[0].strip()
+        if token.isdigit() and not any(word in line.lower() for word in ignored):
+            return token
 
     die("No suitable capture interface found. Run dumpcap -D and pass --interface.")
 
@@ -92,7 +94,7 @@ def auto_interface(dumpcap: str) -> str:
 def build_filter(peer: str) -> str:
     flow_filter = "(tcp port 59869 or udp port 59870 or udp port 59871)"
     if peer:
-        return f"host {peer} and {flow_filter}"
+        return f"(host {peer} or broadcast) and {flow_filter}"
     return flow_filter
 
 

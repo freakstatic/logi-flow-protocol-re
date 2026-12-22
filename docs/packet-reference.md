@@ -1,670 +1,340 @@
-# Logitech Flow / Marconi Protocol — Packet Format Reference
+# Logitech Flow / Marconi — Wire Packet Reference
 
-_Last updated: 2026-06-11 — structural rewrite from decrypted packet captures, Windows binary analysis, and thekogans source review_
+Field layouts, sizes, versions, and encoding for the Flow LAN protocol (`logioptionsplus_agent.exe` **2.9.994631**, SHA-256 `0d7149a8ded851cb492f75e3b78306cc68b60dc623b2341267db17bb15b1f03c`; additional routing/discovery behavior verified in **3.0.1033036**).
 
-This document is a **structural specification** of the Logitech Flow LAN protocol packets. It is intended to be sufficient for implementing packet serialization and deserialization.
-
----
-
-## 1. Protocol Overview
-
-Logitech Flow (internally called **Marconi**) operates in three layers:
-
-| Layer | Transport | Encryption | Purpose |
-|-------|-----------|------------|---------|
-| UDP Discovery | UDP 59870 (broadcast), 59871 (directed) | Bootstrap key (AES-256-GCM) | Peer discovery and presence |
-| TCP Handshake | TCP 59869 | Bootstrap key (AES-256-GCM) | X25519 key exchange, session establishment |
-| TCP Session | TCP 59869 | Session key (AES-256-GCM) | Flow data: settings, mouse/keyboard, clipboard |
-
-**Port table:**
-
-| Port | Proto | Purpose |
-|------|-------|---------|
-| 59869 | TCP | Encrypted Flow tunnel |
-| 59870 | UDP | Broadcast discovery & search |
-| 59871 | UDP | Directed discovery pings |
-
-### Encryption Model
-
-Two encryption layers with distinct keys:
-
-| Key | Scope | KeyId (hex) | Key (hex) |
-|-----|-------|-------------|-----------|
-| **Bootstrap** | Discovery, handshake, nested DeviceData inner frames | `10512c128c6053cea372259d74b8438e60e88d25e5ab463fed92bacde551f394` | `1316ee2215da62321e1e7257104dc24fd6a865e90eca357aa663c66f93da7182` |
-| **Session** | All post-PromoteConnection traffic (outer frames) | Derived per-session via X25519 DHE | Extracted from endpoint memory or dump |
-
-**Key derivation:** Session keys are derived via X25519 ECDH → `thekogans::crypto::SymmetricKey::FromSecretAndSalt` (PBKDF1-style SHA-512, count=1). The frame header carries a 32-byte key identifier; bootstrap traffic uses the fixed bootstrap keyId above, and session traffic uses the negotiated session keyId exchanged during the handshake.
-
-**Nested encryption rule:**
-- `DeviceDataPacket` inner payload → bootstrap key (separate encrypted frame inside the plaintext)
-- `GlobalDataPacket` nested `SetOwnerPacket` → **plaintext** (no additional encryption)
+Related references: [protocol.md](protocol.md), [crypto.md](crypto.md), [settings-and-reconciliation.md](settings-and-reconciliation.md), [host-switching.md](host-switching.md), [clipboard.md](clipboard.md), [STATUS.md](../STATUS.md).
 
 ---
 
-## 2. Wire Formats
+## 1. Layers & Keys
 
-### 2.1 Encrypted Frame Layout (outer)
+| Layer | Transport | Outer Key | Purpose |
+| --- | --- | --- | --- |
+| Discovery | UDP `59870` (broadcast), `59871` (directed) | Per-device master (bootstrap) | Peer discovery and presence |
+| Handshake | TCP `59869` | Per-device master (bootstrap) | X25519 key exchange, session promotion |
+| Session | TCP `59869` | Session | Settings, switching, heartbeats, clipboard |
 
-Applies to all frames on TCP 59869 and UDP discovery packets after encryption wrapping.
+| Key | Scope | KeyId | Key |
+| --- | --- | --- | --- |
+| **Per-device master (bootstrap)** | Discovery, handshake, inner `DeviceDataPacket` frames | `SHA-256("Master device key for: <deviceId>:<serialNumber>.")` | `SHA-256(u32be(id) \|\| u32be(serial) \|\| Buffer(random) \|\| Buffer(password))` ([crypto.md](crypto.md#per-device-master-key-bootstrap-key)) |
+| **Session** | Post-`PromoteConnection` outer TCP frames | Negotiated in `DHEParams` | Derived via X25519 + SHA-512 KDF |
+
+- `DeviceDataPacket` inner payload: **master-key encrypted** Marconi frame.
+- `GlobalDataPacket` inner payload: **plaintext** FARS object (protected by outer session AES-GCM).
+
+---
+
+## 2. Framing & Serialization
+
+### 2.1 Encrypted Frame Layout
 
 | Offset | Size | Type | Field | Notes |
-|--------|------|------|-------|-------|
-| 0x00 | 32 | bytes | keyId | 32-byte key identifier used to select the decrypting key |
-| 0x20 | 4 | u32be | frameCiphertextLength | Length of the following ciphertext block (`CiphertextHeader + nonce + ciphertext + tag`) |
-| 0x24 | 2 | u16be | ivLength | Normally 12 |
-| 0x26 | 4 | u32be | ciphertextLength | Length of ciphertext body |
-| 0x2A | 2 | u16be | macLength | Normally 16 (GCM tag) |
-| 0x2C | ivLength | bytes | nonce | AES-GCM IV (12 bytes) |
-| 0x2C+ivLength | ciphertextLength | bytes | ciphertext | AES-256-GCM encrypted payload |
-| 0x2C+ivLength+ciphertextLength | macLength | bytes | tag | GCM authentication tag (16 bytes) |
+| --- | --- | --- | --- | --- |
+| `0x00` | 32 | bytes | `keyId` | Key selector |
+| `0x20` | 4 | `u32be` | `frameCiphertextLength` | `8 + ivLength + ciphertextLength + macLength` |
+| `0x24` | 2 | `u16be` | `ivLength` | `12` |
+| `0x26` | 4 | `u32be` | `ciphertextLength` | Ciphertext body length |
+| `0x2A` | 2 | `u16be` | `macLength` | `16` (GCM tag) |
+| `0x2C` | `ivLength` | bytes | `nonce` | AES-256-GCM IV |
+| `0x2C+iv` | `ciphertextLength` | bytes | `ciphertext` | AES-256-GCM ciphertext (no AAD) |
+| `0x2C+iv+ct` | `macLength` | bytes | `tag` | GCM authentication tag |
 
-**Total overhead:** 72 bytes (header + tag). No AAD is used for bootstrap frames.
-
-**Frame extraction:** `totalFrameSize = 36 + frameCiphertextLength`.
+`totalFrameSize = 36 + frameCiphertextLength` (72 bytes overhead for 12B IV / 16B tag).
 
 ### 2.2 Plaintext Wrapper
 
-After AES-256-GCM decryption, plaintext starts with a random-padding wrapper:
-
 | Offset | Size | Type | Field | Notes |
-|--------|------|------|-------|-------|
-| 0x00 | 1 | u8 | randomLength | Number of random padding bytes following |
-| 0x01 | 1 | u8 | flags | Bit 0 (`FLAGS_SESSION_HEADER`): session header present |
-| 0x02 | randomLength | bytes | randomBytes | Padding; varying sizes per packet type (see table below) |
-| — | 24 (if flags & 1) | — | sessionHeader | GUID (16 bytes) + sequence number (u64be) |
-| — | … | — | farsBody | FARS packet starts here |
+| --- | --- | --- | --- | --- |
+| `0x00` | 1 | `u8` | `randomLength` | Random padding byte count (thekogans picks `1..100`) |
+| `0x01` | 1 | `u8` | `flags` | Bit `0` (`FLAGS_SESSION_HEADER`): 24-byte session header present. Observed Flow traffic uses `flags = 0` across UDP, TCP, and inner `DeviceData` frames; receivers still skip 24 bytes if bit `0` is set. |
+| `0x02` | `randomLength` | bytes | `randomBytes` | Random padding |
+| — | 24 (if `flags & 1`) | — | `sessionHeader` | `GUID[16] + u64be sequence` |
+| — | … | — | `farsBody` | FARS packet |
 
-**Padding reference by packet type:**
+### 2.3 FARS Header & `SizeT`
 
-| Packet | Inner Pad | Outer Pad | Total Random |
-|--------|-----------|-----------|--------------|
-| InitiateDiscoveryPacket | — | — | 95 |
-| BeaconPacket (broadcast) | — | — | 79 |
-| PingPacket | — | — | 80 |
-| ClientHelloPacket | — | — | 71 |
-| ServerHelloPacket | — | — | 71 |
-| PromoteConnectionPacket | — | — | 30 (fixed) |
-| HeartbeatPacket | — | — | 33 |
-| GlobalDataPacket(SetOwner) | — | — | 12 |
-| DeviceData(ClientDeviceConnect) | 81 | 9 | 90 |
-| DeviceData(ServerDeviceConnect) | 81 | 9 | 90 |
-| DeviceData(Settings) | 84 | 26 | 110 |
-| DeviceData(InitiateFlow, reverse) | 94 | 71 | 165 |
-| DeviceData(InitiateFlow, forward) | 17 | 95 | 112 |
-| DeviceData(SetCurrentHost) | 5 | 2 | 7 |
-| Clipboard(GlobalData) | — | — | 15 |
+| Field | Type | Notes |
+| --- | --- | --- |
+| `magic` | 4 ASCII | `"FARS"` (`46 41 52 53`) |
+| `classNameLength` | `SizeT` | Byte length of `className` |
+| `className` | ASCII | e.g. `"HeartbeatPacket"`, `"DeviceDataPacket"` |
+| `version` | `u16be` | Usually `1`; `BeaconPacket` / `PingPacket` use `2` |
+| `payloadLength` | `SizeT` | Payload byte length |
+| `payload` | bytes | Packet-specific payload |
 
-**Discovery reply variants (directed vs broadcast):**
+**`SizeT` encoding** (thekogans prefix-width varint, not LEB128):
+- 1–8 bytes: `encoded = ((value << 1) | 1) << (bytes - 1)`, little-endian. Trailing zero bits in byte 0 plus 1 = byte width (1-byte values: `2*n + 1`).
+- 9 bytes: `0x00` followed by `u64be` (serializer endianness).
+- Shorthand used below: `V(n)` = `SizeT(n)`, `S(str)` = `SizeT(utf8Len) + bytes` (no NUL terminator), `F(class, payload)` = `"FARS" + S(class) + u16be(1) + V(len) + payload`. `bool` is 1 byte; integers/floats are big-endian (`u16be`, `u32be`, `u64be`, `i64be`, `f32be`).
 
-| Reply Type | Port | Pad Size |
-|------------|------|----------|
-| Broadcast beacon reply | 59870 | 44 |
-| Broadcast ping reply | 59870 | 38 |
-| Directed beacon reply | 59871 | 40 |
-| Directed ping reply | 59871 | 62 |
-| Directed extra discovery | 59871 | 20 |
-| Directed extra beacon | 59871 | 29 |
+Common 1-byte `classNameLength` prefixes:
 
-**Important:** Too-short padding causes packets to be ignored by the official implementation. Match official padding sizes.
-
-### 2.3 FARS Packet Header
-
-All Marconi application packets use the FARS serialization format:
-
-| Offset | Size | Type | Field | Notes |
-|--------|------|------|-------|-------|
-| 0x00 | 4 | ASCII | magic | `"FARS"` (0x46415253) |
-| 0x04 | varint | — | classNameLength | Variable-length encoded; also serves as type tag |
-| 0x04+varint | classNameLength | ASCII | className | e.g. `"HeartbeatPacket"`, `"DeviceDataPacket"` |
-| after class | 2 | u16be | version | Always `0x0001` |
-| after version | varint | — | payloadLength | Variable-length encoded payload size |
-| after payloadLen | payloadLength | — | payload | Packet-specific payload |
-
-**Class name length prefix → class name mapping:**
-
-| Prefix (hex/dec) | Class Name |
-|-------------------|------------|
-| `\x1d` (29) | SettingsPacket, SetOwnerPacket |
-| `\x1f` (31) | HeartbeatPacket |
-| `\x21` (33) | InitiateDiscoveryPacket, ClientHelloPacket, ServerHelloPacket |
-| `\x25` (37) | InitiateFlowPacket |
-| `\x29` (41) | SetCurrentHostPacket |
-| `\x2d` (45) | PromoteConnectionPacket |
-| `\x21` (33, `!`) | DeviceDataPacket, GlobalDataPacket |
-
-_Note: `\x21` is used for multiple packet classes; disambiguation requires parsing the class name string._
-
-**Length encoding:** The classNameLength, payloadLength, and all string lengths use the thekogans variable-length encoding (`SizeT` / `SerializableHeader`):
-- Values are shifted left by 1 and OR'd with 1: `encoded = ((value << 1) | 1) << (bytes - 1)`
-- The low bit of each byte indicates continuation; trailing zeros indicate the byte count.
-- This is NOT a simple u8/u16 length prefix.
+| Prefix | Classes |
+| --- | --- |
+| `0x1d` (len 14) | `SettingsPacket`, `SetOwnerPacket` |
+| `0x1f` (len 15) | `HeartbeatPacket` |
+| `0x21` (len 16) | `DeviceDataPacket`, `GlobalDataPacket` |
+| `0x23` (len 17) | `ClientHelloPacket`, `ServerHelloPacket` |
+| `0x25` (len 18) | `InitiateFlowPacket` |
+| `0x27` (len 19, ASCII `'`) | `X25519AsymmetricKey` |
+| `0x29` (len 20) | `SetCurrentHostPacket` |
+| `0x2f` (len 23) | `InitiateDiscoveryPacket`, `PromoteConnectionPacket` |
 
 ---
 
-## 3. Discovery Packets (Bootstrap-Key Encrypted, UDP)
+## 3. Discovery Packets (UDP, Master Key)
 
-### 3.1 InitiateDiscoveryPacket
+### 3.1 `InitiateDiscoveryPacket` (v1)
 
-**Encryption:** Bootstrap key
-**Transport:** UDP broadcast to port 59870 (also directed to 59871)
-
-| Offset | Size | Type | Field | Notes |
-|--------|------|------|-------|-------|
-| payload+0x00 | 8 | bytes | deviceIdentity | Device serial/identity |
-| payload+0x08 | 4 | u32be | channel | Flow channel number |
-| payload+0x0C | 1 | u8 | presenceFlag | Presence flag (0 = normal) |
-
-**Total payload:** 13 bytes before FARS header and wrapper.
-
-### 3.2 BeaconPacket
-
-**Encryption:** Bootstrap key
-**Transport:** UDP broadcast to port 59870, periodic (~30s)
+UDP broadcast `:59870` (also directed `:59871`). Total payload: **13 bytes**.
 
 | Offset | Size | Type | Field | Notes |
-|--------|------|------|-------|-------|
-| payload+0x00 | 8 | bytes | deviceIdentity | Device serial/identity |
-| payload+0x08 | 4 | u32be | channel | Flow channel number |
-| payload+0x0C | — | len-prefixed string | hostName | Hostname of sender |
-| — | 1 | u8 | presenceFlag | Presence flag |
-| — | 2 | bytes | tail | `e9de` = broadcast, `e9df` = directed reply |
+| --- | --- | --- | --- | --- |
+| `0x00` | 4 | `u32be` | `deviceId` | Options+ device/model ID |
+| `0x04` | 4 | `u32be` | `serialNumber` | 4-byte hardware unit serial number |
+| `0x08` | 4 | `u32be` | `channel` | Flow channel (`0, 1, 2`) |
+| `0x0C` | 1 | `bool` | `force` | `1` = explicit user discovery (`on_discover`), `0` = background/watchdog reconnect |
 
-### 3.3 PingPacket
+### 3.2 `BeaconPacket` (v2)
 
-**Encryption:** Bootstrap key
-**Transport:** UDP unicast to port 59870 or 59871
+UDP broadcast `:59870` / directed `:59871`.
 
 | Offset | Size | Type | Field | Notes |
-|--------|------|------|-------|-------|
-| payload+0x00 | 8 | bytes | deviceIdentity | Device serial/identity |
-| payload+0x08 | 4 | u32be | channel | Flow channel number |
-| payload+0x0C | — | len-prefixed string | hostName | Sender hostname |
-| — | 1 | u8 | presenceFlag | Presence flag |
-| — | 2 | bytes | tail | Always `e9dd` |
+| --- | --- | --- | --- | --- |
+| `0x00` | 4 | `u32be` | `deviceId` | Options+ device/model ID |
+| `0x04` | 4 | `u32be` | `serialNumber` | 4-byte hardware unit serial number |
+| `0x08` | 4 | `u32be` | `channel` | Flow channel |
+| `0x0C` | var | `S(str)` | `hostName` | Sender hostname |
+| — | 1 | `bool` | `force` | Force flag |
+| — | 2 | `u16be` | `pingPort` | `0xe9de` (59870) on broadcast beacons, `0xe9df` (59871) on directed beacons |
 
-**Discovery choreography:**
+### 3.3 `PingPacket` (v2)
 
-```
-Initiator → broadcast:59870  InitiateDiscoveryPacket
-Initiator → broadcast:59870  BeaconPacket
-Responder → initiator:59870  PingPacket
-Responder → initiator:59871  BeaconPacket (directed)
-Initiator → responder:59871  PingPacket (directed)
-Initiator → responder:59869  TCP SYN
-```
+UDP unicast `:59870` / `:59871`.
 
-**Rule:** Daemon must listen on both UDP 59870 and 59871. Directed discovery on 59871 is required.
+| Offset | Size | Type | Field | Notes |
+| --- | --- | --- | --- | --- |
+| `0x00` | 4 | `u32be` | `deviceId` | Options+ device/model ID |
+| `0x04` | 4 | `u32be` | `serialNumber` | 4-byte hardware unit serial number |
+| `0x08` | 4 | `u32be` | `channel` | Flow channel (`localChannel < ping.channel` initiates TCP; `localChannel >= ping.channel` waits as TCP server) |
+| `0x0C` | var | `S(str)` | `hostName` | Sender hostname |
+| — | 1 | `bool` | `force` | Force flag |
+| — | 2 | `u16be` | `connectPort` | `0xe9dd` (TCP 59869) |
 
 ---
 
-## 4. Handshake Packets (Bootstrap-Key Encrypted, TCP)
+## 4. Handshake Packets (TCP, Master Key)
 
-**Important:** ClientHello, ServerHello, and PromoteConnection are generated from **hardcoded binary templates** with dynamic fields patched in (hostname, X25519 public keys, object IDs). They are NOT constructed from scratch field-by-field.
+### 4.1 `ClientHelloPacket` (v1)
 
-### 4.1 ClientHelloPacket
+Payload prefix: `S(hostName) + S(cipherSuite) + F("DHEKeyExchange::DHEParams", ...)`:
+- `cipherSuite`: `"ECDHE_ECDSA_AES-256-GCM_SHA2-512"` (32 bytes; `SizeT(32)` = `0x41`, ASCII `'A'`)
+- `DHEKeyExchange::DHEParams` (see [crypto.md](crypto.md#dheparams-and-x25519asymmetrickey) for full field list):
+  - Inherited `KeyExchange::Params`: `id[32]`, `signature` (`0x01` = empty), `signatureKeyId[32]` (all `0xff`), `S(signatureMessageDigestName)` (`0x01` = empty) — signatures are never populated or verified in Options+ Flow
+  - `X25519Params` FARS object (v1)
+  - `salt` vector (`0x01` = empty `SizeT(0)`)
+  - `keyLength` (`SizeT(32)`), `messageDigestName` (`"SHA2-512"`), `count` (`SizeT(1)`)
+  - `sessionKeyId[32]`, `S(keyName)`, `S(keyDescription)` (when both strings are empty, `sessionKeyId` precedes `"FARS" + 0x27 + "X25519AsymmetricKey"` by 34 bytes)
+  - `X25519AsymmetricKey` v1 object: `"FARS" + SizeT(19) [0x27] + "X25519AsymmetricKey" + u16be(1) + SizeT(size) + objectId[32] + S(name) + S(desc) + bool isPrivate (0x00) + publicKey[32]`
 
-**Encryption:** Bootstrap key
-**Transport:** TCP (client → server)
-**Generation:** Template-based with patches for hostname and X25519 public key
+### 4.2 `ServerHelloPacket` (v1)
 
-**Contains:** X25519 public key, hostname, cipher suite string
+Payload prefix: `S(hostName) + serverId[32] + S(cipherSuite) + F("DHEKeyExchange::DHEParams", ...)`, echoing the client's `sessionKeyId`, leaving `KeyExchange::Params` signature fields empty/unset, and carrying the server's ephemeral `X25519AsymmetricKey` object.
 
-| Field | Notes |
-|-------|-------|
-| clientPublicKey | X25519 ephemeral public key (32 bytes, patched into template) |
-| hostname | Client hostname (patched into template) |
-| cipherSuite | `"AECDHE_ECDSA_AES-256-GCM_SHA2-512"` |
-| clientSerialized | X25519 serialized key object (patched into template) |
-| sessionKeyId | 32 bytes, located 34 bytes before first X25519 object marker |
+### 4.3 `PromoteConnectionPacket` (v1)
 
-### 4.2 ServerHelloPacket
+| Field | Type | Notes |
+| --- | --- | --- |
+| `hostName` | `S(str)` | Client hostname. No server ACK is sent; both endpoints switch subsequent outer TCP frames to the derived session key. |
 
-**Encryption:** Bootstrap key
-**Transport:** TCP (server → client)
-**Generation:** Template-based, copies DHE prefix from ClientHello, patches server X25519 keys
+**Key derivation:**
 
-| Field | Notes |
-|-------|-------|
-| serverPublicKey | X25519 ephemeral public key (patched into template) |
-| sessionKeyId | Copied from ClientHello (same keyId both sides derive) |
-| serverSerialized | X25519 serialized key object (patched into template) |
-
-### 4.3 PromoteConnectionPacket
-
-**Encryption:** Bootstrap key
-**Transport:** TCP (client → server)
-**Generation:** Template-based with hostname patched in
-
-| Field | Notes |
-|-------|-------|
-| hostname | Client hostname (patched into template) |
-
-**Padding:** Fixed 30 bytes of random padding.
-
-**Handshake sequence:**
-
-```
-Client → Server:  ClientHelloPacket    (bootstrap key)
-Server → Client:  ServerHelloPacket    (bootstrap key)
-Client → Server:  PromoteConnectionPacket  (bootstrap key)
-─── session key begins ───
-Client → Server:  DeviceDataPacket(ClientDeviceConnect)
-Server → Client:  DeviceDataPacket(ServerDeviceConnect)
-Server → Client:  DeviceDataPacket(SettingsPacket)
-Client → Server:  DeviceDataPacket(SettingsPacket, counter+1)
+```text
+sharedSecret = X25519(localPrivate, remotePublic)
+salt         = serialize(DHEParams.salt) || clientX25519Object || serverX25519Object
+sessionKey   = SHA512(sharedSecret || salt)[0:32]
 ```
 
-**X25519 session key derivation:**
-
-```
-sharedSecret = X25519(localPrivateKey, remotePublicKey)
-salt         = 0x01 || clientSerializedObject || serverSerializedObject
-sessionKey   = KDF(sharedSecret, salt, length=32, rounds=1, hash=SHA512)
-sessionKeyId = negotiated in the handshake DHE parameters and carried in subsequent frame headers
-```
-
-**Implementation note:** The Hello/Promote packets are still best treated as capture-derived templates with patched dynamic fields. The packet classes, encryption, padding, and patched fields are identified here, but the full field-by-field serialized object graph inside those handshake packets is not yet documented to the same level as `SettingsPacket` or the discovery packets.
+See [crypto.md](crypto.md).
 
 ---
 
-## 5. Session Packets (Session-Key Encrypted, TCP)
+## 5. Session Packets (TCP, Session Key)
 
-### 5.1 HeartbeatPacket
+### 5.1 `HeartbeatPacket` (v1)
 
-**FARS prefix:** `\x1f` (classNameLength = 31)
-**Encryption:** Session key (outer frame)
-**Frequency:** ~15 seconds, alternating between peers
+Total payload: **16 bytes**.
 
 | Offset | Size | Type | Field | Notes |
-|--------|------|------|-------|-------|
-| payload+0x00 | 1 | u8 | counter | Monotonic heartbeat counter (increments each beat) |
+| --- | --- | --- | --- | --- |
+| `0x00` | 8 | `i64be` | `lastReceivedPacketTime` | Tunnel receive timestamp (Unix seconds) |
+| `0x08` | 8 | `i64be` | `currentTime` | Sender `_time64` (Unix seconds) |
 
-**Total payload:** 1 byte.
+`ConnectionMgr` runs a periodic **5 s** alarm timer:
+- **Pending (unpromoted) tunnels:** shut down after **25 s** without receiving a packet (`now > lastReceivedPacketTime + 25`).
+- **Promoted tunnels (`state == 4`), send:** both TCP client and server send `HeartbeatPacket` when `now > lastSentPacketTime + 10` (sampled every 5 s → `~15 s` cadence when idle).
+- **Promoted tunnels, receive timeout:** shut down when `now > lastReceivedPacketTime + 20` (`2 × 10 s`; sampled every 5 s → triggers at `21–25 s`).
+- **Clock skew:** incoming `HeartbeatPacket` timestamp fields are logged only and never compared against the local clock.
 
-**Behavior:** Both sides echo their own counters. Pure keepalive, no state machine. The responder should echo a heartbeat reply within ~2–26 ms. **Do not** send proactive outbound heartbeats from the non-initiating peer; Windows closes the connection with FIN.
+### 5.2 `GlobalDataPacket` (v1)
 
-### 5.2 GlobalDataPacket
+Outer frame uses the **session key**; inner `Buffer` holds **plaintext** FARS (`SetOwnerPacket` or clipboard packets).
 
-**FARS prefix:** `\x21` (classNameLength = 33)
-**Encryption:** Session key (outer frame); nested payload is **plaintext** (not bootstrap-encrypted)
-**Contains:** Sender hostname + nested plaintext FARS frame (typically `SetOwnerPacket`)
+| Field | Type | Notes |
+| --- | --- | --- |
+| `hostName` | `S(str)` | Sender hostname |
+| `fragmentNumber` | `SizeT` | 1-based (`03` = 1) |
+| `fragmentCount` | `SizeT` | Total fragments (`03` = 1) |
+| `bufferEndianness` | `u8` | `0`=unknown, `1`=little, `2`=big/network |
+| `bufferLength` | `SizeT` | Full allocated `Buffer` capacity |
+| `readOffset` | `SizeT` | Start of valid data (`01` = 0) |
+| `writeOffset` | `SizeT` | End of valid data |
+| `allocator` | `S(str)` | Ordinarily `"DefaultAllocator"` |
+| `bufferData` | `bufferLength` bytes | Valid payload is `bufferData[readOffset:writeOffset]` |
 
-| Offset | Size | Type | Field | Notes |
-|--------|------|------|-------|-------|
-| payload+0x00 | — | len-prefixed string | hostname | Sender's hostname |
-| — | 1 | u8 | objectMarker1 | Always `0x03` |
-| — | 1 | u8 | objectMarker2 | Always `0x03` |
-| — | 1 | u8 | objectMarker3 | Always `0x02` |
-| — | varint | — | objectSize | Size of nested object payload |
-| — | 1 | u8 | innerMarker | Always `0x01` |
-| — | varint | — | innerLength | Size of inner body |
-| — | varint | — | allocatorLength | Length of allocator string |
-| — | allocatorLength | ASCII | allocator | Always `"DefaultAllocator"` |
-| — | innerLength | — | innerFarsBody | Nested plaintext FARS packet (e.g. SetOwnerPacket) |
+Payloads exceeding the per-tunnel **`0x200000` (2 MiB)** packet budget minus header overhead are split into `1..fragmentCount` fragments. On receive, `fragmentNumber == 1` allocates a fresh reassembly buffer (`0x200000 * fragmentCount`, discarding any prior incomplete transfer), subsequent fragments append `[readOffset:writeOffset]` in TCP order, and the inner FARS object is decoded when `fragmentNumber == fragmentCount`. No per-fragment NACK or retransmission exists beyond TCP.
 
-**Note:** Unlike `DeviceDataPacket`, the nested body here is NOT separately encrypted.
+### 5.3 `DeviceDataPacket` (v1)
 
-### 5.3 DeviceDataPacket
-
-**FARS prefix:** `\x21` (classNameLength = 33)
-**Encryption:** Session key (outer frame); inner frame uses **bootstrap key**
-**Contains:** Device identity + channel + nested encrypted FARS frame + 84-byte tail
+Outer frame uses the **session key**; inner `Buffer` holds a **master-key encrypted** Marconi frame.
 
 | Offset | Size | Type | Field | Notes |
-|--------|------|------|-------|-------|
-| payload+0x00 | 8 | bytes | deviceIdentity | Device serial/identity |
-| payload+0x08 | 4 | u32be | channel | Sender's Flow channel number |
-| — | 1 | u8 | objectMarker1 | Always `0x03` |
-| — | 1 | u8 | objectMarker2 | Always `0x03` |
-| — | 1 | u8 | objectMarker3 | Always `0x02` |
-| — | varint | — | objectSize | inner_frame_len + 84 |
-| — | 1 | u8 | innerMarker | Always `0x01` |
-| — | varint | — | innerLength | Size of inner body before decryption |
-| — | varint | — | allocatorLength | Length of allocator string |
-| — | allocatorLength | ASCII | allocator | Always `"DefaultAllocator"` |
-| — | innerLength | — | innerFrame | Bootstrap-key encrypted Marconi frame |
-| — | 84 | bytes | tail | Host/context-specific data (see tail format below) |
+| --- | --- | --- | --- | --- |
+| `0x00` | 8 | bytes | `deviceIdentity` | `u32be deviceId + u32be serialNumber` |
+| `0x08` | 4 | `u32be` | `channel` | Sender Flow channel |
+| — | `SizeT` | `SizeT` | `fragmentNumber` | 1-based (`03` = 1) |
+| — | `SizeT` | `SizeT` | `fragmentCount` | Total fragments (`03` = 1) |
+| — | 1 | `u8` | `bufferEndianness` | `02` (network) |
+| — | `SizeT` | `SizeT` | `bufferLength` | Allocated length (`innerFrameLen + 84` in ordinary AES-GCM path) |
+| — | `SizeT` | `SizeT` | `readOffset` | Normally `0` (`01`) |
+| — | `SizeT` | `SizeT` | `writeOffset` | End of inner frame |
+| — | `S(str)` | `S(str)` | `allocator` | `"DefaultAllocator"` |
+| — | `bufferLength` | bytes | `bufferData` | Inner master-key Marconi frame in `[readOffset:writeOffset]`, followed by `bufferLength - writeOffset` unused `malloc` slack bytes |
 
-**84-byte tail format:**
-- Normally: 84 zero bytes
-- When keyboard link active: UTF-16-like structured data containing `{deviceUuid}\0{deviceType}` padded with nulls
+`DeviceDataPacket` uses the same **`0x200000` (2 MiB)** per-tunnel fragmentation threshold and single-buffer reassembly logic as `GlobalDataPacket`.
 
-Example keyboard link tail structure:
-```
-{ UUID-UTF16 } 0x00 { deviceType-UTF16 } 0x00 0x00 ... (padded to 84 bytes)
-```
-
-**Decryption of inner frame:** After session-key decryption of the outer frame, locate the inner encrypted frame within the DeviceDataPacket payload and decrypt it with the **bootstrap key**. The result is one of: `SettingsPacket`, `InitiateFlowPacket`, `SetCurrentHostPacket`, `ClientDeviceConnectPacket`, `ServerDeviceConnectPacket`.
+**Why 84 slack bytes appear:** the cipher allocates `plaintext + 156` (`36+8+16+32+64`) via non-zeroing `malloc`, AES-GCM writes `plaintext + 72` (`36+8+12+16`), and the `Buffer` writer serializes full capacity, leaving `84` uninitialized bytes past `writeOffset`. They are **not** metadata.
 
 ---
 
-## 6. Nested Packets (Bootstrap-Key Encrypted inside DeviceDataPacket, or Plaintext inside GlobalDataPacket)
+## 6. Nested Session Packets
 
-### 6.1 SetOwnerPacket (plaintext inside GlobalDataPacket)
+### 6.1 `SetOwnerPacket`
 
-**FARS prefix:** `\x1d` (classNameLength = 29)
-**Encryption:** None (nested plaintext inside GlobalDataPacket)
+Version 1 — plaintext inside `GlobalDataPacket`.
 
-| Offset | Size | Type | Field | Notes |
-|--------|------|------|-------|-------|
-| payload+0x00 | 2 | bytes | prefix | Always `01 00` |
-| — | — | len-prefixed string | hostname | Owner hostname |
-| — | 1 | u8 | enabled | `0x01` = confirm |
+| Field | Type | Notes |
+| --- | --- | --- |
+| `previousHost` | `S(str)` | Previous owner hostname (may be empty) |
+| `previousOS` | `u8` | `0`=Unknown, `1`=Windows, `2`=Linux, `3`=macOS |
+| `currentHost` | `S(str)` | Current owner hostname (may be empty) |
+| `currentOS` | `u8` | `0`=Unknown, `1`=Windows, `2`=Linux, `3`=macOS |
 
-**Usage:** Sent inside `GlobalDataPacket` to claim or confirm ownership.
+### 6.2 `SettingsPacket`
 
-### 6.2 SettingsPacket (bootstrap-key encrypted inside DeviceDataPacket)
-
-**FARS prefix:** `\x1d` (classNameLength = 29)
-**Encryption:** Bootstrap key (inside DeviceDataPacket)
+Version 1 — master-key encrypted inside `DeviceDataPacket`.
 
 | Offset | Size | Type | Field | Notes |
-|--------|------|------|-------|-------|
-| payload+0x00 | 8 | bytes | deviceIdentity | Device serial |
-| payload+0x08 | 4 | u32be | channel | Sender's Flow channel |
-| payload+0x0C | 4 | u32be | counter | Increments on each settings change |
-| — | — | len-prefixed string | layout | Usually `"horizontal"` |
-| — | 20–28 | bytes | stateBlob | Variable-length state blob (see below) |
-| — | variable | — | rows[] | Heterogeneous row entries (see row formats) |
+| --- | --- | --- | --- | --- |
+| `0x00` | 8 | bytes | `deviceIdentity` | `u32be deviceId + u32be serialNumber` |
+| `0x08` | 4 | `u32be` | `channel` | Sender Flow channel |
+| `0x0C` | 4 | `u32be` | `counter` | Settings revision |
+| — | var | `S(str)` | `layout` | `"horizontal"`, `"vertical"`, `"left-top"`, `"right-top"`, `"left-bottom"`, `"right-bottom"` |
+| `+0x00` | 1 | `bool` | `on` | Flow enabled |
+| `+0x01` | 1 | `bool` | `ctrlKey` | Require Ctrl held to switch |
+| `+0x02` | 1 | `bool` | `copyPaste` | Clipboard sync enabled |
+| `+0x03` | 1 | `bool` | `dragDrop` | Drag & drop enabled |
+| `+0x04` | 1 | `bool` | `hotCorners` | Corner exclusion enabled (75-unit native inset) |
+| `+0x05` | 1 | `bool` | `keyboardLink` | Linked keyboard switching enabled |
+| `+0x06` | 4 | `u32be` | `keyboardId` | Unset when both `keyboardId` and `keyboardSerialNumber` are `0xffffffff` |
+| `+0x0A` | 4 | `u32be` | `keyboardSerialNumber` | Unset when both are `0xffffffff` |
+| `+0x0E` | var | `row[3]` | `peers` | Exactly 3 full rows (no row count) |
 
-**State blob (variable length, 20–28 bytes):**
+Each row:
 
-The blob length varies across captures. The parser probes lengths 20–28 and accepts the one that yields valid rows. Most common is 22 bytes.
+| Field | Type | Notes |
+| --- | --- | --- |
+| `channel` | `u32be` | Flow slot (`0, 1, 2`) |
+| `keyboardChannel` | `u32be` | Independent keyboard slot (`0` is valid, `0xffffffff` = unset) |
+| `hostName` | `S(str)` | Hostname, `""` for vacant slot, or `"--remove-from-flow"` on removal |
+| `enabled` | `u8` | `0x01` = enabled, `0x00` = disabled |
 
-| Offset | Size | Type | Field | Notes |
-|--------|------|------|-------|-------|
-| 0x00 | 1 | bool | on | Flow enabled |
-| 0x01 | 1 | bool | ctrlKey | Ctrl-key modifier |
-| 0x02 | 1 | bool | copyPaste | Clipboard copy/paste |
-| 0x03 | 1 | bool | dragDrop | Drag and drop |
-| 0x04 | 1 | bool | hotCorners | Hot corners |
-| 0x05 | 1 | bool | keyboardLink | Keyboard link enabled |
-| 0x06 | 4 | u32be | keyboardId | Keyboard device ID (`0xffffffff` if unknown) |
-| 0x0A | 4 | u32be | keyboardSerialNumber | Keyboard serial (`0xffffffff` if unknown) |
-| 0x0E | 4 | u32be | trailing1 | Usually zero; `0xffffffff` in placeholder variants |
-| 0x12 | 4 | u32be | trailing2 | Usually zero; may differ in placeholder variants |
-| 0x16 | 4 | u32be | trailing3 | Present in 26–28 byte blobs; meaning unknown |
+Row order encodes spatial screen topology for `layout`. Vacant slots are identified by empty `hostName` and may carry either `0xffffffff` or another valid `keyboardChannel`. See [settings-and-reconciliation.md](settings-and-reconciliation.md).
 
-**Observed state blob variants:**
+### 6.3 `InitiateFlowPacket`
 
-| Length | Hex | Description |
-|--------|-----|-------------|
-| 22 | `0100010100000006b35b42c457360000000000000000` | Keyboard link OFF, known identity |
-| 22 | `0100010100010006b35b42c457360000000000000000` | Keyboard link ON, known identity |
-| 22 | `010001010000ffffffffffffffff00000000ffffffff` | Unknown keyboard channel (placeholder) |
-
-**Common field mapping for the 22-byte state blob:**
-
-| Relative Offset | Field | Values |
-|-----------------|-------|--------|
-| 0x00 | on | `00` = false, `01` = true |
-| 0x01 | ctrlKey | `00` = false, `01` = true |
-| 0x02 | copyPaste | `00` = false, `01` = true |
-| 0x03 | dragDrop | `00` = false, `01` = true |
-| 0x04 | hotCorners | `00` = false, `01` = true |
-| 0x05 | keyboardLink | `00` = false, `01` = true |
-| 0x06-0x09 | keyboardId | `u32be` |
-| 0x0A-0x0D | keyboardSerialNumber | `u32be` |
-| 0x0E-0x11 | trailing1 | Usually `00000000` |
-| 0x12-0x15 | trailing2 | `00000000` when keyboard known, placeholder-specific otherwise |
-
-**Row formats:**
-
-_Compact host-only row (channel = 0):_
-
-| Offset | Size | Type | Field |
-|--------|------|------|-------|
-| — | — | len-prefixed string | hostname |
-| — | 1 | u8 | enabled (`0x01` = enabled, `0x00` = disabled) |
-
-_Full row:_
+Version 1 — master-key encrypted inside `DeviceDataPacket`. Total payload: **8 bytes**.
 
 | Offset | Size | Type | Field | Notes |
-|--------|------|------|-------|-------|
-| — | 4 | u32be | channel | Peer's Flow channel |
-| — | 4 | u32be | keyboardChannel | Linked keyboard channel (`0xffffffff` = none) |
-| — | — | len-prefixed string | hostname | May be empty string |
-| — | 1 | u8 | enabled | `0x01` = enabled, `0x00` = disabled |
+| --- | --- | --- | --- | --- |
+| `0x00` | 4 | `u32be` | `direction` | Source host exited edge across all 6 layouts: `0` = Left, `1` = Right, `2` = Top, `3` = Bottom |
+| `0x04` | 4 | `f32be` | `normalizedPosition` | `[0.0, 1.0]` normalized cursor coordinate along the exited edge |
 
-**Row ordering:** Not always sender-first. Compact rows can precede full rows. `--remove-from-flow` can appear as a hostname in unpair/position operations.
+### 6.4 `SetCurrentHostPacket`
 
-**Operational constraints:**
-
-- In steady-state paired settings, row channels are 1-based.
-- `keyboardChannel = ffffffff` is reserved for the no-keyboard / placeholder row.
-- A linked host's `keyboardChannel` matches that host's Flow channel.
-- Send exactly one Settings response per peer Settings request. Bursts of repeated Settings replies can crash Logi Options+.
-- The 84-byte tail after the inner Settings frame is part of the on-wire structure and must be preserved as peer/context-specific data rather than synthesized blindly.
-
-### 6.3 InitiateFlowPacket (bootstrap-key encrypted inside DeviceDataPacket)
-
-**FARS prefix:** `\x25` (classNameLength = 37)
-**Encryption:** Bootstrap key (inside DeviceDataPacket)
+Version 1 — master-key encrypted inside `DeviceDataPacket`. Total payload: **4 bytes**.
 
 | Offset | Size | Type | Field | Notes |
-|--------|------|------|-------|-------|
-| payload+0x00 | 4 | u32be | direction | Direction flag: `0` = reverse (left), `1` = forward (right) |
-| payload+0x04 | 4 | f32be | normalizedPosition | Screen edge position where mouse crossed |
+| --- | --- | --- | --- | --- |
+| `0x00` | 4 | `u32be` | `destinationFlowChannel` | Destination Flow channel (`0, 1, 2`); switch ACK |
 
-**Total payload:** 8 bytes.
+### 6.5 `ClientDeviceConnectPacket` & `ServerDeviceConnectPacket`
 
-**Flow edge position constants (capture-derived):**
-
-| Direction | Value |
-|-----------|-------|
-| Reverse (left edge) | `0.53294414` |
-| Forward (right edge) | `0.56255794` |
-
-**Usage:** Sent when the source host initiates a mouse/keyboard transition to another host. The `direction` and `normalizedPosition` encode which screen edge the mouse crossed.
-
-### 6.4 SetCurrentHostPacket (bootstrap-key encrypted inside DeviceDataPacket)
-
-**FARS prefix:** `\x29` (classNameLength = 41)
-**Encryption:** Bootstrap key (inside DeviceDataPacket)
+Version 1 — master-key encrypted inside `DeviceDataPacket`.
 
 | Offset | Size | Type | Field | Notes |
-|--------|------|------|-------|-------|
-| payload+0x00 | 4 | u32be | hostId | Target Flow channel (`0x00000001`, `0x00000002`, `0x00000003`, ...) |
+| --- | --- | --- | --- | --- |
+| `0x00` | 8 | bytes | `deviceIdentity` | `u32be deviceId + u32be serialNumber` |
+| `0x08` | 4 | `u32be` | `channel` | Sender Flow channel |
+| `0x0C` | var | `S(str)` | `hostName` | Sender hostname |
 
-**Total payload:** 4 bytes (FARS header adds 9 more → payloadLength = 0x09 in doc).
+### 6.6 `KeyPacket` (unused legacy)
 
-**Usage:** Sent by the target host acknowledging a mouse transition.
-
-### 6.5 ClientDeviceConnectPacket (bootstrap-key encrypted inside DeviceDataPacket)
-
-**Encryption:** Bootstrap key (inside DeviceDataPacket)
-**Sent by:** TCP client (initiator) as the first session-key-encrypted frame after handshake.
-
-| Offset | Size | Type | Field | Notes |
-|--------|------|------|-------|-------|
-| payload+0x00 | 8 | bytes | deviceIdentity | Device serial |
-| payload+0x08 | 4 | u32be | channel | Sender's Flow channel |
-| payload+0x0C | — | len-prefixed string | hostName | Client hostname |
-
-### 6.6 ServerDeviceConnectPacket (bootstrap-key encrypted inside DeviceDataPacket)
-
-**Encryption:** Bootstrap key (inside DeviceDataPacket)
-**Sent by:** TCP server (listener) in response to ClientDeviceConnect.
-
-| Offset | Size | Type | Field | Notes |
-|--------|------|------|-------|-------|
-| payload+0x00 | 8 | bytes | deviceIdentity | Device serial |
-| payload+0x08 | 4 | u32be | channel | Sender's Flow channel |
-| payload+0x0C | — | len-prefixed string | hostName | Server hostname |
+`logitech::flow::keyboard::KeyPacket` (class name `"KeyPacket"`, version 1) serializes **6 bytes**: `u32be` + `u8` + `u8`. Registered in the FARS factory via `StaticInit`, but never constructed, sent, or handled in `Device::OnDevicePacket` / `Keyboard::OnDevicePacket`.
 
 ---
 
-## 7. Clipboard & Keyboard Packets
+## 7. Clipboard Packets (v1 — plaintext inside `GlobalDataPacket`)
 
-These packets are carried inside `DeviceDataPacket` (bootstrap-key encrypted inner frames). Their inner payloads are USB HID reports or opaque platform-specific data forwarded without transformation by Logi Options+.
+`C = S(hostName) S(clipboardId) S(requestId)`. `V(...)` and `F(...)` are defined in §2.3. Full schemas (`Directory::Entry`, `Exception`, normalized RGBA `image`, ranges, and Windows OLE activation) are in [clipboard.md](clipboard.md).
 
-| Packet Class | Direction | Content |
-|---|---|---|
-| `keyboard::KeyPacket` | Source → Target | USB HID keyboard report, forwarded opaquely |
-| `clipboard::ClipboardUpdatePacket` | Source → Target | Clipboard change notification; payload: sequenceId (u32be) + format list |
-| `clipboard::GetFormatDataPacket` | Target → Source | Request clipboard data in a specific format |
-| `clipboard::GetFolderFileDescriptorsPacket` | Target → Source | Request folder file descriptors |
-| `clipboard::GetFileDescriptorsPacket` | Target → Source | Request file descriptors |
-| `clipboard::GetFileDataPacket` | Target → Source | Request file data |
-| `clipboard::FormatDataPacket` | Source → Target | Clipboard data in requested format; payload: sequenceId (u32be) + formatName + data |
-| `clipboard::FileDescriptorsPacket` | Source → Target | File descriptor list |
-| `clipboard::FileDataPacket` | Source → Target | File content data |
-| `clipboard::ErrorPacket` | Either | Error response |
-
-**ClipboardUpdatePacket payload:**
-
-| Offset | Size | Type | Field |
-|--------|------|------|-------|
-| 0x00 | 4 | u32be | sequenceId |
-| — | varint | — | formatCount |
-| — | variable | — | formatNames[] | Each is a len-prefixed string |
-
-**FormatDataPacket payload:**
-
-| Offset | Size | Type | Field |
-|--------|------|------|-------|
-| 0x00 | 4 | u32be | sequenceId |
-| — | — | len-prefixed string | formatName |
-| — | variable | bytes | data |
+| FARS class | Payload |
+| --- | --- |
+| `ClipboardUpdatePacket` | `S(hostName) S(clipboardId) V(count) S(format)[count]` |
+| `GetFormatDataPacket` | `C S(format)` |
+| `FormatDataPacket` | `C S(format) Buffer(zlib data)` |
+| `GetFileDescriptorsPacket` | `C bool topLevelOnly` |
+| `GetFolderFileDescriptorsPacket` | `C S(folderPath) bool topLevelOnly` |
+| `FileDescriptorsPacket` | `C V(count) {S(path) F("Directory::Entry", entry)}[count] u8 senderOS` |
+| `GetFileDataPacket` | `C S(path) F("Directory::Entry", entry) u64be offset u32be requestedCount` |
+| `FileDataPacket` | Same metadata/range as `GetFileData`, then `Buffer(zlib data)` |
+| `ErrorPacket` | `C Exception` |
 
 ---
 
-## 8. Action-to-Packet Mapping
+## 8. Action-to-Packet Summary
 
-| Action | Outer Packet | Inner Packet | Key Detail |
-|--------|-------------|-------------|------------|
-| Disable peer | DeviceDataPacket | SettingsPacket | Target peer's `enabled` = `0x00` |
-| Enable peer | DeviceDataPacket | SettingsPacket | Target peer's `enabled` = `0x01` |
-| Mouse transition | GlobalDataPacket → DeviceDataPacket → DeviceDataPacket → GlobalDataPacket | SetOwnerPacket(prefix=0100) → InitiateFlowPacket → SetCurrentHostPacket → SetOwnerPacket | Source claims → initiates flow → target confirms |
-| Peer position change | DeviceDataPacket | SettingsPacket | `--remove-from-flow` entries; `horizontal` field encodes layout |
-| Unpair | GlobalDataPacket → DeviceDataPacket → DeviceDataPacket → DeviceDataPacket | SetOwnerPacket → InitiateFlowPacket(zeros) → SetCurrentHostPacket → SettingsPacket | `--remove-from-flow` for both peers, then TCP FIN |
-| Heartbeat | HeartbeatPacket | (none) | 1-byte counter, ~15s interval |
-| Claim ownership | GlobalDataPacket | SetOwnerPacket(prefix=0100) | Sent by source at flow start/unpair |
-| Confirm ownership | GlobalDataPacket | SetOwnerPacket | Sent by target after flow arrival |
-
-**Mouse transition choreography (full sequence):**
-
-```
-1. Source → Target:  GlobalDataPacket(SetOwnerPacket, hostname=source)
-2. [~8 seconds]
-3. Source → Target:  DeviceDataPacket(InitiateFlowPacket, direction, position)
-4. Target → Source:  DeviceDataPacket(SetCurrentHostPacket, hostId=targetChannel)
-5. Target → Source:  GlobalDataPacket(SetOwnerPacket, hostname=target)
-6. Heartbeats continue
-```
-
-**Unpair choreography (full sequence):**
-
-```
-1. Source → Target:  GlobalDataPacket(SetOwnerPacket) + DeviceDataPacket(InitiateFlowPacket, zeros)
-2. Target → Source:  DeviceDataPacket(SetCurrentHostPacket, hostId)
-3. [~26 seconds]
-4. Source → Target:  DeviceDataPacket(InitiateFlowPacket, data=counter)
-5. Target → Source:  DeviceDataPacket(SetCurrentHostPacket, hostId)
-6. Source → Target:  DeviceDataPacket(SettingsPacket, --remove-from-flow for both peers)
-7. TCP FIN/ACK teardown
-```
+| Action | Outer | Inner | Key detail |
+| --- | --- | --- | --- |
+| Enable / disable peer | `DeviceDataPacket` | `SettingsPacket` | Peer row `enabled` = `0x01` / `0x00` |
+| Toggle Hold Ctrl | `DeviceDataPacket` | `SettingsPacket` | `ctrlKey` flag + incremented `counter` |
+| Reorder peers | `DeviceDataPacket` | `SettingsPacket` | `layout` + 3-row order + incremented `counter` |
+| Remove peer | `DeviceDataPacket` | `SettingsPacket` | `"--remove-from-flow"` row(s), 250 ms drain |
+| Switch request | `DeviceDataPacket` | `InitiateFlowPacket` | `direction` (`0..3` source edge), `normalizedPosition` |
+| Switch ACK | `DeviceDataPacket` | `SetCurrentHostPacket` | `destinationFlowChannel` |
+| Keepalive | `HeartbeatPacket` | — | Symmetric (`> 10 s` send / `> 20 s` receive timeout) |
+| Announce owner | `GlobalDataPacket` | `SetOwnerPacket` | Previous/current host + OS enum |
+| Clipboard | `GlobalDataPacket` | `Clipboard*` / `*File*` / `ErrorPacket` | Plaintext FARS, zlib Buffers |
 
 ---
 
-## 9. Implementation Notes
+## Appendix A: Constants & Sentinels
 
-### Discovery
-- Listen on both UDP 59870 and 59871.
-- Official clients use broadcast AND directed packets.
-- Packet padding (random-length) matters; too-short packets are ignored.
-- The local Flow channel must match the local device's current Easy-Switch / host slot; do not infer it from the peer's advertised channel.
-
-### TCP Client (Outbound) Sequence
-1. Send `ClientHelloPacket` with hostname (bootstrap key).
-2. Receive `ServerHelloPacket` (bootstrap key).
-3. Derive session key from X25519 exchange.
-4. Send `PromoteConnectionPacket` (bootstrap key).
-5. Send `DeviceDataPacket(ClientDeviceConnect)` (session key, first session frame).
-6. Wait for `DeviceDataPacket(ServerDeviceConnect)`.
-7. Wait for `DeviceDataPacket(SettingsPacket)`.
-8. Reply with exactly one `DeviceDataPacket(SettingsPacket)` using counter+1.
-9. If the peer sends a corrected follow-up `SettingsPacket`, answer it once without emitting a burst, and advance the stored counter to the just-sent value.
-10. Stay passive for heartbeat: do NOT send proactive `HeartbeatPacket`. Echo received heartbeats only.
-11. Keep HID++ host-switching asynchronous. Do not block the TCP event loop for HID probing (~10s can cause Windows to FIN).
-12. Split keyboard/mouse HID switching into independent per-device workers.
-
-### TCP Server (Inbound) Sequence
-1. Receive `ClientHelloPacket` (bootstrap key).
-2. Send `ServerHelloPacket` (bootstrap key).
-3. Derive session key.
-4. Receive `PromoteConnectionPacket` (bootstrap key).
-5. Receive `DeviceDataPacket(ClientDeviceConnect)` (session key).
-6. Respond with `ServerDeviceConnect`, `SettingsPacket`, etc.
-
-### Nested Encryption
-- `DeviceDataPacket`: decrypt outer (session key), then decrypt inner frame (bootstrap key).
-- `GlobalDataPacket`: decrypt outer (session key); nested `SetOwnerPacket` is plaintext within.
-- `GlobalDataPacket` owner payload includes a wrapper (`hostname + 030302 + object length + inner length + allocator`) before the nested `SetOwnerPacket`.
-
-### Critical Pitfalls
-- **Do not** send a Settings x4 burst; this crashes Logi Options+.
-- **Do not** send proactive outbound heartbeats from the non-initiating peer; Windows closes the connection with FIN.
-- **Do not** perform synchronous HID switching during frame handling; queue it asynchronously with a 10s duplicate suppression.
-- **Do not** reply to the peer's `GlobalData(SetOwnerPacket)` confirmation with another owner packet.
-- **Do not** reuse a just-sent Settings counter locally; advance stored state to the transmitted `counter+1` value.
-
----
-
-## 10. Remaining Unknowns
-
-- Exact election rule for TCP initiator vs. acceptor role.
-- Full field semantics for the last 4–12 bytes of the SettingsPacket state blob beyond known-identity vs. placeholder distinction.
-- Exact format of keyboard HID reports inside DeviceDataPacket action payloads (opaque forwarding).
-
----
-
-## Appendix A: Key Constants
-
-```
-Bootstrap key:      1316ee2215da62321e1e7257104dc24fd6a865e90eca357aa663c66f93da7182
-Bootstrap keyId:   10512c128c6053cea372259d74b8438e60e88d25e5ab463fed92bacde551f394
-
-Padding constants:
-  kDiscoveryPad                          = 95
-  kBeaconPad                             = 79
-  kPingPad                               = 80
-  kClientHelloPad                        = 71
-  kServerHelloPad                        = 71
-  kHeartbeatPad                          = 33
-  kGlobalSetOwnerPad                     = 12
-  kServerConnectInnerPad                 = 81
-  kServerConnectOuterPad                 = 9
-  kSettingsInnerPad                      = 84
-  kSettingsOuterPad                      = 26
-  kInitiateFlowReverseInnerPad           = 94
-  kInitiateFlowReverseOuterPad           = 71
-  kInitiateFlowForwardInnerPad           = 17
-  kInitiateFlowForwardOuterPad           = 95
-  kSetCurrentHostInnerPad                = 5
-  kSetCurrentHostOuterPad                = 2
-  kClipboardGlobalPad                    = 15
-
-Discovery reply padding:
-  kDiscoveryReplyBroadcastBeaconPad        = 44
-  kDiscoveryReplyBroadcastPingPad        = 38
-  kDiscoveryReplyDirectedBeaconPad       = 40
-  kDiscoveryReplyDirectedPingPad         = 62
-  kDiscoveryReplyPeerDiscoveryPad        = 20
-  kDiscoveryReplyPeerBeaconPad           = 29
-
-Beacon/Ping tails:
-  kBeaconTailBroadcast                   = e9de
-  kBeaconTailDirected                    = e9df
-  Ping tail                              = e9dd
-
-Flow edge positions:
-  kFlowEdgePositionReverse               = 0.53294414
-  kFlowEdgePositionForward               = 0.56255794
-
-Device data tail:
-  kDeviceDataTailLength                  = 84
-
-Sentinel values:
-  kUnsetChannel                          = 0xffffffff
-```
+| Value | Meaning |
+| --- | --- |
+| `1316ee2215da62321e1e7257104dc24fd6a865e90eca357aa663c66f93da7182` | Example per-device master AES-256 key (`438307:1279751315`) |
+| `10512c128c6053cea372259d74b8438e60e88d25e5ab463fed92bacde551f394` | Example per-device master `keyId` (`SHA-256("Master device key for: 438307:1279751315.")`) |
+| `0xe9dd` / `0xe9de` / `0xe9df` | Ports `59869` / `59870` / `59871` |
+| `0x200000` | Per-tunnel `GlobalData` / `DeviceData` packet fragmentation budget (2 MiB) |
+| `0xffffffff` | Unset `keyboardChannel` / unset `keyboardId`+`keyboardSerialNumber` |
+| `"--remove-from-flow"` | Removal sentinel in `SettingsPacket` row `hostName` |

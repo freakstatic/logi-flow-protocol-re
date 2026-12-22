@@ -16,9 +16,8 @@ Output:
   captures/<name>/<name>.pcapng          - packet capture
   captures/<name>/flow_keys.log          - CDB key trap output
   captures/<name>/capture_metadata.json  - capture metadata
-  captures/<name>/session_keys.json      - extracted session keys (ready for flow_crypto.py)
 
-After .172 -> .241:
+Decrypt afterwards:
   python3 tools/flow_crypto.py decrypt captures/<name>/<name>.pcapng \\
     --key-log captures/<name>/flow_keys.log
 """
@@ -28,7 +27,7 @@ import glob
 import json
 import os
 import re
-import signal
+import shutil
 import subprocess
 import sys
 import time
@@ -36,17 +35,16 @@ from datetime import datetime, timezone
 from typing import Optional
 
 # --- Configuration ---
-SCRIPT_VERSION = "2026-05-19.3-single-session-dir"
-TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
-REPO_ROOT = os.path.dirname(TOOLS_DIR)
+SCRIPT_VERSION = "2026-12-22.1-verified-cdb-offsets"
 
-# CDB breakpoint offsets (Logi Options+)
-DERIVE_ENTRY_OFFSET = "0x19b6ae0"
-KEY_DUMP_OFFSET = "0x19b6e36"
+# CDB breakpoint offsets (Windows Logi Options+ agent 2.9.994631)
+AGENT_SHA256 = "0d7149a8ded851cb492f75e3b78306cc68b60dc623b2341267db17bb15b1f03c"
+DERIVE_ENTRY_OFFSET = "0x1ba6050"
+KEY_DUMP_OFFSET = "0x1ba63a6"
 
 # Known CDB paths
 CDB_CANDIDATES = [
-    r"C:\Temp\debuggers\cdb.exe",
+    r"C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe",
     r"C:\Program Files\WindowsApps\Microsoft.WinDbg_*\amd64\cdb.exe",
 ]
 
@@ -57,14 +55,16 @@ DUMPCAP_CANDIDATES = [
 ]
 
 
-def find_exe(candidates: list[str]) -> Optional[str]:
-    """Find first existing executable from a list of patterns."""
+def find_exe(candidates: list[str], binary_name: str = "") -> Optional[str]:
+    """Find first existing executable from a list of patterns or PATH."""
     for pattern in candidates:
-        matches = glob.glob(pattern)
-        if matches:
-            return matches[0]
+        for match in glob.glob(pattern):
+            if os.path.isfile(match):
+                return match
         if os.path.isfile(pattern):
             return pattern
+    if binary_name:
+        return shutil.which(binary_name)
     return None
 
 
@@ -72,7 +72,7 @@ def find_process(name: str) -> Optional[int]:
     """Find PID of a running process by image name."""
     result = subprocess.run(
         ["tasklist", "/fi", f"imagename eq {name}", "/fo", "csv", "/nh"],
-        capture_output=True, text=True, shell=True,
+        capture_output=True, text=True,
     )
     for line in result.stdout.strip().split("\n"):
         line = line.strip().strip('"')
@@ -116,8 +116,8 @@ def has_real_key_dump(log: str) -> bool:
             if stripped == "===KEY_END===":
                 return saw_dump_line
             if stripped.startswith("0:") or stripped.startswith("bp "):
-                return False
-            # CDB db output starts with an address and at least 8 hex bytes.
+                break
+            # CDB db output starts with an address and 16 hex bytes per line.
             if dump_line.match(stripped):
                 saw_dump_line = True
     return False
@@ -128,7 +128,13 @@ def main() -> None:
     parser.add_argument("--peer", default="", help="IP address of Flow peer to filter capture")
     parser.add_argument("--name", default="", help="Session name (default: auto-generated)")
     parser.add_argument("--timeout", type=int, default=300, help="Max seconds to wait for pair (default: 300)")
-    parser.add_argument("--interface", default="", help="Dumpcap interface index (auto-detect WiFi)")
+    parser.add_argument(
+        "--post-key-wait",
+        type=int,
+        default=15,
+        help="Seconds to keep capturing after key derivation so Settings/post-handshake traffic is recorded (default: 15)",
+    )
+    parser.add_argument("--interface", default="", help="Dumpcap interface index (auto-detect Wi-Fi)")
     parser.add_argument("--cdb", default="", help="Path to cdb.exe")
     parser.add_argument("--dumpcap", default="", help="Path to dumpcap.exe")
     args = parser.parse_args()
@@ -142,40 +148,52 @@ def main() -> None:
     session_dir = os.path.join(repo_root, "captures", session_name)
     os.makedirs(session_dir, exist_ok=True)
 
-    dumpcap = args.dumpcap or find_exe(DUMPCAP_CANDIDATES)
+    dumpcap = args.dumpcap or find_exe(DUMPCAP_CANDIDATES, "dumpcap.exe")
     if not dumpcap:
         die("dumpcap.exe not found. Install Wireshark or pass --dumpcap.")
 
-    cdb = args.cdb or find_exe(CDB_CANDIDATES)
+    cdb = args.cdb or find_exe(CDB_CANDIDATES, "cdb.exe")
     if not cdb:
         die("cdb.exe not found. Install WinDbg or pass --cdb.")
 
     agent_pid = find_process("logioptionsplus_agent.exe")
     if not agent_pid:
         die("logioptionsplus_agent.exe not running. Start Logi Options+ first.")
+    fingerprint = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+         f"$ErrorActionPreference = 'Stop'; "
+         f"(Get-FileHash -LiteralPath (Get-Process -Id {agent_pid}).Path).Hash"],
+        capture_output=True, text=True,
+    )
+    if fingerprint.returncode or fingerprint.stdout.strip().lower() != AGENT_SHA256:
+        die("Could not verify the running agent build for these CDB offsets.")
 
     # --- Interface detection ---
     iface = args.interface
     if not iface:
         result = subprocess.run([dumpcap, "-D"], capture_output=True, text=True)
+        if result.returncode != 0:
+            die(f"dumpcap -D failed: {result.stderr.strip()}")
         for line in result.stdout.splitlines():
-            if "Wi-Fi" in line:
-                iface = line.split(".")[0].strip()
+            token = line.split(".", 1)[0].strip()
+            if token.isdigit() and ("Wi-Fi" in line or "WiFi" in line):
+                iface = token
                 break
         if not iface:
             for line in result.stdout.splitlines():
-                if not any(x in line.lower() for x in ("loopback", "bluetooth", "local area connection*")):
-                    parts = line.split(".")
-                    if parts:
-                        iface = parts[0].strip()
-                        break
+                token = line.split(".", 1)[0].strip()
+                if token.isdigit() and not any(
+                    x in line.lower() for x in ("loopback", "bluetooth", "npcap", "local area connection*")
+                ):
+                    iface = token
+                    break
         if not iface:
             die("No suitable capture interface found. Run dumpcap -D and pass --interface.")
 
     # --- Capture filter ---
     flow_filter = "(tcp port 59869 or udp port 59870 or udp port 59871)"
     if args.peer:
-        flow_filter = f"host {args.peer} and {flow_filter}"
+        flow_filter = f"(host {args.peer} or broadcast) and {flow_filter}"
 
     # --- CDB script ---
     cdb_script_path = os.path.join(session_dir, "cdb_script.txt")
@@ -187,9 +205,13 @@ def main() -> None:
     
     cdb_commands = (
         f'.logopen "{key_log_path}"\n'
-        f'.sxn ibp\n'
+        # `sxn` is a debugger command, not a dot command. Keep the complete
+        # breakpoint listing in the key log so a future capture can distinguish
+        # an armed trap from an echoed command that never resolved.
+        f'sxn ibp\n'
         f'bp logioptionsplus_agent+{DERIVE_ENTRY_OFFSET} ".echo ===DERIVE_ENTRY===; g"\n'
-        f'bp logioptionsplus_agent+{KEY_DUMP_OFFSET} ".echo ===KEY_DUMP===; db poi(@r14) L180; .echo ===KEY_END===; g"\n'
+        f'bp logioptionsplus_agent+{KEY_DUMP_OFFSET} ".echo ===KEY_DUMP===; db poi(@r14) L180; .echo ===KEY_END===; .logclose; .detach; q"\n'
+        'bl\n'
         ".echo TRAP_READY\n"
         "g\n"
     )
@@ -205,6 +227,7 @@ def main() -> None:
         "host": os.environ.get("COMPUTERNAME", "unknown"),
         "started": utc_now(),
         "agent_pid": agent_pid,
+        "agent_sha256": AGENT_SHA256,
         "cdb": cdb,
         "dumpcap": dumpcap,
         "interface": iface,
@@ -274,33 +297,52 @@ def main() -> None:
     key_trapped = False
     dots = 0
 
-    while time.time() < deadline:
-        time.sleep(1)
-        dots += 1
-        if dots % 10 == 0:
-            elapsed = int(time.time() - (deadline - args.timeout))
-            print(f"  [{elapsed}s] still waiting...", flush=True)
-            
-        if not os.path.exists(key_log_path):
-            continue
-        try:
-            size = os.path.getsize(key_log_path)
-            with open(key_log_path, "r", errors="replace") as f:
-                log = f.read()
-            if has_real_key_dump(log):
-                key_trapped = True
+    try:
+        while time.time() < deadline:
+            time.sleep(1)
+            dots += 1
+            if dots % 10 == 0:
+                elapsed = int(time.time() - (deadline - args.timeout))
+                print(f"  [{elapsed}s] still waiting...", flush=True)
+
+            if not os.path.exists(key_log_path):
+                continue
+            try:
+                with open(key_log_path, "r", errors="replace") as f:
+                    log = f.read()
+                if has_real_key_dump(log):
+                    key_trapped = True
+                    break
+            except Exception:
+                pass
+
+            if cdb_proc.poll() is not None:
+                print(f"[!] CDB exited with code {cdb_proc.returncode}", flush=True)
+                time.sleep(2)
+                if os.path.exists(key_log_path):
+                    try:
+                        with open(key_log_path, "r", errors="replace") as f:
+                            if has_real_key_dump(f.read()):
+                                key_trapped = True
+                    except Exception:
+                        pass
                 break
-        except Exception:
-            pass
 
-        if cdb_proc.poll() is not None:
-            print(f"[!] CDB exited with code {cdb_proc.returncode}", flush=True)
-            time.sleep(2)
-            break
+        if key_trapped and args.post_key_wait > 0:
+            print(f"[*] Session key trapped; capturing {args.post_key_wait}s of post-handshake traffic...", flush=True)
+            time.sleep(args.post_key_wait)
+    except KeyboardInterrupt:
+        print("\n[!] Interrupted; stopping packet capture...", flush=True)
+    finally:
+        # --- Stop capture ---
+        if dumpcap_proc.poll() is None:
+            dumpcap_proc.terminate()
+            try:
+                dumpcap_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                dumpcap_proc.kill()
+                dumpcap_proc.wait()
 
-    # --- Stop capture ---
-    dumpcap_proc.terminate()
-    dumpcap_proc.wait(timeout=5)
     metadata["capture_ended"] = utc_now()
     metadata["capture_size"] = os.path.getsize(pcap_path) if os.path.exists(pcap_path) else 0
 
@@ -308,8 +350,6 @@ def main() -> None:
     if key_trapped:
         print()
         print("[+] Session key trapped successfully.")
-        # Try to extract keys right away using the built-in extractor
-        # Write session_keys.json
         key_log_exists = os.path.exists(key_log_path) and os.path.getsize(key_log_path) > 0
         metadata["key_trapped"] = True
         metadata["key_log_size"] = os.path.getsize(key_log_path) if key_log_exists else 0
@@ -334,15 +374,22 @@ def main() -> None:
     print(f"  Key log: {key_log_path}")
     print(f"  Metadata: {meta_path}")
     print()
-    print("  Next: copy to Linux and run:")
+    print("  Next: decrypt with:")
     print(f"    python3 tools/flow_crypto.py decrypt captures/{session_name}/{session_name}.pcapng \\")
     print(f"      --key-log captures/{session_name}/flow_keys.log")
     print("=" * 60)
 
-    # CDB keeps running — user must kill manually
+    # The successful key-dump breakpoint requests a clean debugger detach.
+    # Do not force-kill CDB here: terminating an attached debugger can terminate
+    # logioptionsplus_agent as well. On a missed key trap, leave it attached and
+    # require a normal application close or a separately verified detach.
     if cdb_proc.poll() is None:
         print()
-        print("[*] CDB still attached. To detach: taskkill /f /im cdb.exe")
+        if key_trapped:
+            print("[!] CDB did not detach after the key dump; do not force-kill it.")
+        else:
+            print("[!] CDB remains attached after a missed key trap; do not force-kill it.")
+            print("    Close Logi Options+ normally to detach its agent, then restart it if needed.")
 
 
 if __name__ == "__main__":

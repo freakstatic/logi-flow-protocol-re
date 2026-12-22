@@ -23,12 +23,13 @@ import re
 import socket
 import struct
 import sys
+import zlib
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Iterable, Iterator
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 
 
 FLOW_PORTS = {59869, 59870, 59871}
@@ -39,6 +40,29 @@ BOOTSTRAP_KEY = bytes.fromhex(
     "1316ee2215da62321e1e7257104dc24fd6a865e90eca357aa663c66f93da7182"
 )
 KNOWN_KEYS = {BOOTSTRAP_KEY_ID.hex(): BOOTSTRAP_KEY.hex()}
+KNOWN_PACKET_SUFFIXES = [
+    "ClipboardUpdatePacket",
+    "GetFolderFileDescriptorsPacket",
+    "GetFileDescriptorsPacket",
+    "FileDescriptorsPacket",
+    "GetFormatDataPacket",
+    "FormatDataPacket",
+    "GetFileDataPacket",
+    "FileDataPacket",
+    "SetCurrentHostPacket",
+    "InitiateFlowPacket",
+    "ClientDeviceConnectPacket",
+    "ServerDeviceConnectPacket",
+    "PromoteConnectionPacket",
+    "ServerHelloPacket",
+    "ClientHelloPacket",
+    "SetOwnerPacket",
+    "HeartbeatPacket",
+    "SettingsPacket",
+    "DeviceDataPacket",
+    "GlobalDataPacket",
+    "ErrorPacket",
+]
 
 
 def be16(buf: bytes, off: int) -> int:
@@ -71,6 +95,7 @@ class TransportPayload:
     dst: str
     dport: int
     payload: bytes
+    seq: int | None = None
 
 
 @dataclass
@@ -103,7 +128,10 @@ class DecryptRow:
     plaintextLength: int = 0
     packetOffset: int | None = None
     packetClass: str = ""
+    nestedPacketClass: str = ""
     plaintextPath: str = ""
+    nestedPlaintextPath: str = ""
+    extractedPayloadPath: str = ""
     plaintextHead: str = ""
     strings: list[str] | None = None
     note: str = ""
@@ -168,6 +196,8 @@ def iter_pcapng(data: bytes) -> Iterator[Packet]:
     off = 0
     endian = "<"
     linktypes: dict[int, int] = {}
+    ts_units: dict[int, float] = {}
+    ts_offsets: dict[int, int] = {}
     no = 0
     while off + 12 <= len(data):
         block_type, block_len = struct.unpack_from(endian + "II", data, off)
@@ -185,14 +215,36 @@ def iter_pcapng(data: bytes) -> Iterator[Packet]:
             bom = body[:4]
             endian = "<" if bom == b"\x4d\x3c\x2b\x1a" else ">"
             linktypes.clear()
+            ts_units.clear()
+            ts_offsets.clear()
         elif block_type == 0x00000001 and len(body) >= 8:
             iface_id = len(linktypes)
             linktypes[iface_id] = struct.unpack_from(endian + "H", body, 0)[0]
+            ts_unit = 1e-6
+            ts_offset = 0
+            opt_off = 8
+            while opt_off + 4 <= len(body):
+                opt_code, opt_len = struct.unpack_from(endian + "HH", body, opt_off)
+                opt_off += 4
+                if opt_code == 0:
+                    break
+                if opt_off + opt_len > len(body):
+                    break
+                opt_val = body[opt_off : opt_off + opt_len]
+                if opt_code == 9 and opt_len >= 1:
+                    res = opt_val[0]
+                    ts_unit = 2.0 ** -(res & 0x7F) if (res & 0x80) else 10.0 ** -(res & 0x7F)
+                elif opt_code == 14 and opt_len == 8:
+                    ts_offset = struct.unpack_from(endian + "q", opt_val, 0)[0]
+                opt_off += pad4(opt_len)
+            ts_units[iface_id] = ts_unit
+            ts_offsets[iface_id] = ts_offset
         elif block_type == 0x00000006 and len(body) >= 20:
             iface_id, ts_hi, ts_lo, caplen, _origlen = struct.unpack_from(endian + "IIIII", body, 0)
             pkt = body[20 : 20 + caplen]
             no += 1
-            ts = ((ts_hi << 32) | ts_lo) / 1_000_000
+            ticks = (ts_hi << 32) | ts_lo
+            ts = ts_offsets.get(iface_id, 0) + ticks * ts_units.get(iface_id, 1e-6)
             yield Packet(no, ts, linktypes.get(iface_id, 1), pkt)
 
         off += block_len
@@ -200,12 +252,18 @@ def iter_pcapng(data: bytes) -> Iterator[Packet]:
 
 def transport_payload(packet: Packet) -> TransportPayload | None:
     pkt = packet.data
-    if packet.linktype != 1:
+    if packet.linktype == 1:  # Ethernet
+        protocol_offset, header_length = 12, 14
+    elif packet.linktype == 113:  # Linux cooked capture v1
+        protocol_offset, header_length = 14, 16
+    elif packet.linktype == 276:  # Linux cooked capture v2 (tcpdump -i any)
+        protocol_offset, header_length = 0, 20
+    else:
         return None
-    if len(pkt) < 34 or pkt[12:14] != b"\x08\x00":
+    if len(pkt) < header_length + 20 or pkt[protocol_offset:protocol_offset + 2] != b"\x08\x00":
         return None
 
-    ip = pkt[14:]
+    ip = pkt[header_length:]
     if not ip or (ip[0] >> 4) != 4:
         return None
     ihl = (ip[0] & 0x0F) * 4
@@ -225,9 +283,10 @@ def transport_payload(packet: Packet) -> TransportPayload | None:
             return TransportPayload(packet.no, packet.ts, "udp", src, sport, dst, dport, body[8:length])
     if proto == 6 and len(body) >= 20:
         sport, dport = be16(body, 0), be16(body, 2)
+        seq = be32(body, 4)
         thl = (body[12] >> 4) * 4
         if 20 <= thl <= len(body):
-            return TransportPayload(packet.no, packet.ts, "tcp", src, sport, dst, dport, body[thl:])
+            return TransportPayload(packet.no, packet.ts, "tcp", src, sport, dst, dport, body[thl:], seq)
     return None
 
 
@@ -259,16 +318,158 @@ def parse_marconi_frame(transport: TransportPayload) -> MarconiFrame | None:
     )
 
 
+def parse_marconi_frame_from_bytes(transport: TransportPayload, payload: bytes) -> MarconiFrame | None:
+    if len(payload) < 60:
+        return None
+    frame_len = be32(payload, 32)
+    iv_len = be16(payload, 36)
+    ct_len = be32(payload, 38)
+    mac_len = be16(payload, 42)
+    total = 44 + iv_len + ct_len + mac_len
+    if frame_len != 8 + iv_len + ct_len + mac_len:
+        return None
+    if iv_len <= 0 or ct_len <= 0 or mac_len <= 0:
+        return None
+    if total > len(payload):
+        return None
+
+    iv_off = 44
+    ct_off = iv_off + iv_len
+    mac_off = ct_off + ct_len
+    frame_payload = payload[:total]
+    return MarconiFrame(
+        transport=TransportPayload(
+            transport.frame,
+            transport.ts,
+            transport.proto,
+            transport.src,
+            transport.sport,
+            transport.dst,
+            transport.dport,
+            frame_payload,
+            None,
+        ),
+        key_id=frame_payload[:32],
+        iv=frame_payload[iv_off:ct_off],
+        ciphertext=frame_payload[ct_off:mac_off],
+        mac=frame_payload[mac_off : mac_off + mac_len],
+        frame_length=frame_len,
+    )
+
+
+MAX_TCP_GAP_BYTES = 4 * 1024 * 1024
+
+
+def assemble_tcp_stream(segments: list[TransportPayload]) -> tuple[bytes, list[tuple[int, int, int, float | None]]]:
+    ordered = sorted(segments, key=lambda item: (item.seq or 0, item.frame))
+    if not ordered:
+        return b"", []
+
+    expected = ordered[0].seq or 0
+    stream = bytearray()
+    ranges: list[tuple[int, int, int, float | None]] = []
+
+    for seg in ordered:
+        if not seg.payload or seg.seq is None:
+            continue
+        seq = seg.seq
+        payload = seg.payload
+        if seq < expected:
+            overlap = expected - seq
+            if overlap >= len(payload):
+                continue
+            payload = payload[overlap:]
+            seq = expected
+        elif seq > expected:
+            gap = seq - expected
+            if gap > MAX_TCP_GAP_BYTES:
+                # Guard against OOM on 32-bit sequence wraparound or reused 4-tuple.
+                break
+            stream.extend(b"\x00" * gap)
+            expected = seq
+
+        start = len(stream)
+        stream.extend(payload)
+        end = len(stream)
+        ranges.append((start, end, seg.frame, seg.ts))
+        expected = seq + len(payload)
+
+    return bytes(stream), ranges
+
+
+def transport_for_stream_frame(
+    template: TransportPayload,
+    payload: bytes,
+    offset: int,
+    ranges: list[tuple[int, int, int, float | None]],
+) -> TransportPayload:
+    frame_no = template.frame
+    ts = template.ts
+    for start, end, seg_frame, seg_ts in ranges:
+        if start <= offset < end:
+            frame_no = seg_frame
+            ts = seg_ts
+            break
+    return TransportPayload(
+        frame_no,
+        ts,
+        template.proto,
+        template.src,
+        template.sport,
+        template.dst,
+        template.dport,
+        payload,
+        None,
+    )
+
+
+def parse_marconi_stream(
+    template: TransportPayload,
+    stream: bytes,
+    ranges: list[tuple[int, int, int, float | None]],
+) -> Iterator[MarconiFrame]:
+    off = 0
+    while off + 44 <= len(stream):
+        payload = stream[off:]
+        transport = transport_for_stream_frame(template, payload, off, ranges)
+        frame = parse_marconi_frame_from_bytes(transport, payload)
+        if not frame:
+            break
+        yield frame
+        total = 44 + len(frame.iv) + len(frame.ciphertext) + len(frame.mac)
+        off += total
+
+
 def iter_marconi_frames(path: Path) -> Iterator[MarconiFrame]:
+    tcp_streams: dict[tuple[str, int, str, int], list[TransportPayload]] = {}
+    udp_payloads: list[TransportPayload] = []
+
     for packet in iter_pcap(path):
         transport = transport_payload(packet)
         if not transport:
             continue
         if transport.sport not in FLOW_PORTS and transport.dport not in FLOW_PORTS:
             continue
+        if transport.proto == "udp":
+            udp_payloads.append(transport)
+        elif transport.payload:
+            key = (transport.src, transport.sport, transport.dst, transport.dport)
+            tcp_streams.setdefault(key, []).append(transport)
+
+    for transport in udp_payloads:
         frame = parse_marconi_frame(transport)
         if frame:
             yield frame
+
+    for stream_key in sorted(tcp_streams):
+        segments = tcp_streams[stream_key]
+        if not segments:
+            continue
+        assembled, ranges = assemble_tcp_stream(segments)
+        if not assembled:
+            continue
+        template = segments[0]
+        yield from parse_marconi_stream(template, assembled, ranges)
 
 
 def plaintext_packet_offset(plaintext: bytes) -> int | None:
@@ -280,6 +481,22 @@ def plaintext_packet_offset(plaintext: bytes) -> int | None:
     return off if off <= len(plaintext) else None
 
 
+def normalize_packet_class(name: str) -> str:
+    for suffix in sorted(KNOWN_PACKET_SUFFIXES, key=len, reverse=True):
+        if name.endswith(suffix):
+            return suffix
+    return name
+
+
+def packet_classes_in_bytes(buf: bytes) -> list[str]:
+    classes: list[str] = []
+    for match in re.finditer(rb"([A-Za-z0-9_:]+Packet)", buf):
+        klass = normalize_packet_class(match.group(1).decode("ascii", "replace"))
+        if klass not in classes:
+            classes.append(klass)
+    return classes
+
+
 def packet_class(plaintext: bytes) -> str:
     off = plaintext_packet_offset(plaintext)
     windows = []
@@ -287,9 +504,9 @@ def packet_class(plaintext: bytes) -> str:
         windows.append(plaintext[off : off + 256])
     windows.append(plaintext[:320])
     for window in windows:
-        match = re.search(rb"([A-Za-z0-9_:]+Packet)", window)
-        if match:
-            return match.group(1).decode("ascii", "replace")
+        classes = packet_classes_in_bytes(window)
+        if classes:
+            return classes[0]
     return ""
 
 
@@ -297,9 +514,85 @@ def interesting_strings(plaintext: bytes) -> list[str]:
     out: list[str] = []
     for raw in re.findall(rb"[A-Za-z0-9_.:/@+-]{4,}", plaintext):
         text = raw.decode("latin1", "replace")
-        if any(token in text for token in ("Packet", "desktop", "DESKTOP", "dinm", "FARS", "AECD")):
+        if any(token in text for token in ("Packet", "desktop", "DESKTOP", "FARS", "ECDHE")):
             out.append(text)
     return out[:12]
+
+
+def nested_global_packet_class(plaintext: bytes, outer_class: str) -> str:
+    for klass in packet_classes_in_bytes(plaintext[:512]):
+        if klass != outer_class:
+            return klass
+    return ""
+
+
+def find_nested_marconi_frame(buf: bytes, key_id: bytes) -> tuple[int, bytes, bytes, bytes] | None:
+    pos = 0
+    while True:
+        hit = buf.find(key_id, pos)
+        if hit < 0:
+            return None
+        if hit + 44 > len(buf):
+            return None
+        frame_len = be32(buf, hit + 32)
+        iv_len = be16(buf, hit + 36)
+        ct_len = be32(buf, hit + 38)
+        mac_len = be16(buf, hit + 42)
+        total = 44 + iv_len + ct_len + mac_len
+        if (
+            frame_len == 8 + iv_len + ct_len + mac_len
+            and iv_len > 0
+            and ct_len > 0
+            and mac_len > 0
+            and hit + total <= len(buf)
+        ):
+            iv_off = hit + 44
+            ct_off = iv_off + iv_len
+            mac_off = ct_off + ct_len
+            return hit, buf[iv_off:ct_off], buf[ct_off:mac_off], buf[mac_off : mac_off + mac_len]
+        pos = hit + 1
+
+
+def nested_device_packet_details(plaintext: bytes) -> tuple[str, bytes | None]:
+    nested = find_nested_marconi_frame(plaintext, BOOTSTRAP_KEY_ID)
+    if not nested:
+        return "", None
+    _offset, iv, ciphertext, mac = nested
+    try:
+        inner = AESGCM(BOOTSTRAP_KEY).decrypt(iv, ciphertext + mac, None)
+    except Exception:
+        return "", None
+    return packet_class(inner), inner
+
+
+def sniff_payload_extension(payload: bytes) -> str:
+    if payload.startswith(b"%PDF"):
+        return ".pdf"
+    if payload.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if payload.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if payload.startswith(b"PK\x03\x04"):
+        return ".zip"
+    return ".bin"
+
+
+def extract_filedata_payload(plaintext: bytes) -> bytes | None:
+    search_buf = plaintext
+    marker = plaintext.rfind(b"DefaultAllocator")
+    if marker >= 0:
+        search_buf = plaintext[marker + len(b"DefaultAllocator") :]
+    candidates = (b"\x78\x01", b"\x78\x5e", b"\x78\x9c", b"\x78\xda")
+    for start in range(len(search_buf) - 1):
+        if search_buf[start : start + 2] not in candidates:
+            continue
+        try:
+            payload = zlib.decompress(search_buf[start:])
+        except Exception:
+            continue
+        if payload:
+            return payload
+    return None
 
 
 def looks_like_plaintext(plaintext: bytes) -> bool:
@@ -334,26 +627,50 @@ def parse_hex_key(value: str) -> bytes:
 
 
 def parse_key_file(path: Path) -> list[CandidateKey]:
+    text = path.read_text(errors="replace")
     candidates: list[CandidateKey] = []
     seen: set[tuple[str, str]] = set()
-    for lineno, line in enumerate(path.read_text(errors="replace").splitlines(), 1):
+
+    def add(key_id: str, key: str, source: str) -> None:
+        item = (key_id.lower(), key.lower())
+        if item not in seen:
+            seen.add(item)
+            candidates.append(CandidateKey(item[0], item[1], source))
+
+    try:
+        parsed = json.loads(text)
+    except Exception:
+        parsed = None
+
+    if isinstance(parsed, dict):
+        parsed = [parsed]
+    if isinstance(parsed, list):
+        for idx, entry in enumerate(parsed):
+            if not isinstance(entry, dict):
+                continue
+            raw_key = str(entry.get("key") or entry.get("aes") or entry.get("session_key") or "")
+            raw_id = str(entry.get("key_id") or entry.get("keyId") or "")
+            if re.fullmatch(r"[0-9a-fA-F]{64}", raw_key):
+                valid_id = raw_id if re.fullmatch(r"[0-9a-fA-F]{64}", raw_id) else ""
+                add(valid_id, raw_key, f"{path}[{idx}]")
+        if candidates:
+            return candidates
+
+    for lineno, line in enumerate(text.splitlines(), 1):
         key_id = ""
         key = ""
-        if match := re.search(r"keyId\s*[:=]\s*([0-9a-fA-F]{64})", line):
+        if match := re.search(r'"?(?:key_id|keyId)"?\s*[:=]\s*"?([0-9a-fA-F]{64})"?', line):
             key_id = match.group(1).lower()
-        if match := re.search(r"\b(?:key|aes|session_key)\s*[:=]\s*([0-9a-fA-F]{64})", line):
+        if match := re.search(r'\b"?(?:key|aes|session_key)"?\s*[:=]\s*"?([0-9a-fA-F]{64})"?', line):
             key = match.group(1).lower()
-        if not key:
+        if not key and not key_id:
             hexes = re.findall(r"\b[0-9a-fA-F]{64}\b", line)
             if len(hexes) == 1:
                 key = hexes[0].lower()
             elif len(hexes) >= 2:
                 key_id, key = hexes[0].lower(), hexes[1].lower()
         if key:
-            item = (key_id, key)
-            if item not in seen:
-                seen.add(item)
-                candidates.append(CandidateKey(key_id, key, f"{path}:{lineno}"))
+            add(key_id, key, f"{path}:{lineno}")
     return candidates
 
 
@@ -542,6 +859,7 @@ def decrypt_capture(path: Path, outdir: Path, candidates: list[CandidateKey]) ->
         else:
             wildcard.append(cand)
 
+    stem_counts: dict[tuple[int, str], int] = {}
     for frame in frames:
         key_id = frame.key_id.hex()
         transport = frame.transport
@@ -566,8 +884,12 @@ def decrypt_capture(path: Path, outdir: Path, candidates: list[CandidateKey]) ->
             pt = decrypt_one(frame, bytes.fromhex(cand.key))
             if pt is None:
                 continue
-            name = f"frame_{transport.frame:06d}_{key_id[:8]}.bin"
-            plain_path = outdir / name
+            stem_key = (transport.frame, key_id[:8])
+            occ = stem_counts.get(stem_key, 0) + 1
+            stem_counts[stem_key] = occ
+            suffix = "" if occ == 1 else f"_{occ}"
+            stem = f"frame_{transport.frame:06d}_{key_id[:8]}{suffix}"
+            plain_path = outdir / f"{stem}.bin"
             plain_path.write_bytes(pt)
             row.decrypted = True
             row.key = cand.key
@@ -578,6 +900,21 @@ def decrypt_capture(path: Path, outdir: Path, candidates: list[CandidateKey]) ->
             row.plaintextPath = str(plain_path)
             row.plaintextHead = pt[:128].hex()
             row.strings = interesting_strings(pt)
+            if row.packetClass == "GlobalDataPacket":
+                row.nestedPacketClass = nested_global_packet_class(pt, row.packetClass)
+                if row.nestedPacketClass == "FileDataPacket":
+                    extracted = extract_filedata_payload(pt)
+                    if extracted is not None:
+                        extracted_path = outdir / f"{stem}.payload{sniff_payload_extension(extracted)}"
+                        extracted_path.write_bytes(extracted)
+                        row.extractedPayloadPath = str(extracted_path)
+            elif row.packetClass == "DeviceDataPacket":
+                nested_class, nested_plaintext = nested_device_packet_details(pt)
+                row.nestedPacketClass = nested_class
+                if nested_plaintext is not None:
+                    nested_path = outdir / f"{stem}.inner.bin"
+                    nested_path.write_bytes(nested_plaintext)
+                    row.nestedPlaintextPath = str(nested_path)
             break
         if not row.decrypted:
             row.note = "no matching key"
@@ -597,6 +934,8 @@ def write_rows(rows: list[DecryptRow], outdir: Path) -> None:
     with (outdir / "summary.txt").open("w") as fh:
         for row in rows:
             klass = row.packetClass or "-"
+            if row.nestedPacketClass:
+                klass = f"{klass}/{row.nestedPacketClass}"
             dec = "dec" if row.decrypted else "enc"
             fh.write(
                 f"#{row.frame:<6} {row.proto.upper():3s} {row.src}:{row.sport} -> "
@@ -631,17 +970,114 @@ def derive_thekogans_key(
     return bytes(key)
 
 
-def _parse_fars_dhe_key(plaintext: bytes) -> bytes | None:
-    """Extract X25519 public key from a decrypted ClientHello/ServerHello."""
-    marker = b"X25519AsymmetricKey"
-    idx = plaintext.find(marker)
+def _read_sizet(buf: bytes, off: int) -> tuple[int, int] | None:
+    if off >= len(buf):
+        return None
+    first = buf[off]
+    if first == 0:
+        if off + 9 > len(buf):
+            return None
+        return int.from_bytes(buf[off + 1 : off + 9], "big"), off + 9
+    tz = (first & -first).bit_length() - 1
+    width = tz + 1
+    if off + width > len(buf):
+        return None
+    raw = int.from_bytes(buf[off : off + width], "little")
+    return raw >> (tz + 1), off + width
+
+
+def _read_sizet_bytes(buf: bytes, off: int) -> tuple[bytes, int] | None:
+    parsed = _read_sizet(buf, off)
+    if parsed is None:
+        return None
+    length, pos = parsed
+    if pos + length > len(buf):
+        return None
+    return buf[pos : pos + length], pos + length
+
+
+def _parse_fars_dhe_material(plaintext: bytes) -> dict[str, object] | None:
+    """Parse X25519 object, public key, negotiated sessionKeyId, and DHE parameters."""
+    dhe_marker = b"FARS3DHEKeyExchange::DHEParams"
+    key_marker = b"FARS'X25519AsymmetricKey"
+    dhe_idx = plaintext.find(dhe_marker)
+    search_from = dhe_idx if dhe_idx >= 0 else 0
+    idx = plaintext.find(key_marker, search_from)
     if idx < 0:
         return None
-    key_start = idx + len(marker) + 3  # marker + 2-byte header + 1-byte length
-    key = plaintext[key_start:key_start + 32]
-    if len(key) == 32 and shannon_entropy(key) >= 4.0:
-        return key
-    return None
+
+    pos = idx + len(key_marker)
+    if pos + 2 > len(plaintext) or be16(plaintext, pos) != 1:
+        return None
+    pos += 2
+    size_parsed = _read_sizet(plaintext, pos)
+    if size_parsed is None:
+        return None
+    obj_size, payload_start = size_parsed
+    obj_end = payload_start + obj_size
+    if obj_end > len(plaintext):
+        return None
+
+    cur = payload_start
+    if cur + 32 > obj_end:
+        return None
+    cur += 32  # objectId
+    for _ in range(2):  # name, description
+        field = _read_sizet_bytes(plaintext, cur)
+        if field is None or field[1] > obj_end:
+            return None
+        cur = field[1]
+    if cur + 1 + 32 != obj_end:
+        return None
+    pub_key = plaintext[cur + 1 : obj_end]
+
+    session_key_id = plaintext[idx - 34 : idx - 2] if idx >= 34 else b""
+    salt_serialized = b"\x01"
+    key_length = 32
+    hash_name = "SHA512"
+    count = 1
+
+    params_marker = b"FARS\x19X25519Params"
+    params_idx = plaintext.find(params_marker, search_from, idx)
+    if params_idx >= 0:
+        p = params_idx + len(params_marker)
+        if p + 2 <= idx and be16(plaintext, p) == 1:
+            p += 2
+            p_size = _read_sizet(plaintext, p)
+            if p_size is not None and p_size[1] + p_size[0] <= idx:
+                p = p_size[1] + p_size[0]
+                salt_start = p
+                salt_field = _read_sizet_bytes(plaintext, p)
+                if salt_field is not None and salt_field[1] <= idx:
+                    salt_serialized = plaintext[salt_start : salt_field[1]]
+                    p = salt_field[1]
+                    kl = _read_sizet(plaintext, p)
+                    if kl is not None and kl[1] <= idx:
+                        key_length, p = kl
+                        digest_field = _read_sizet_bytes(plaintext, p)
+                        if digest_field is not None and digest_field[1] <= idx:
+                            raw_digest, p = digest_field
+                            digest_text = raw_digest.decode("ascii", "replace").upper().replace("-", "")
+                            if digest_text == "SHA2512":
+                                hash_name = "SHA512"
+                            elif digest_text == "SHA2256":
+                                hash_name = "SHA256"
+                            elif digest_text in ("SHA512", "SHA256"):
+                                hash_name = digest_text
+                            cnt = _read_sizet(plaintext, p)
+                            if cnt is not None and cnt[1] + 32 <= idx:
+                                count, p = cnt
+                                session_key_id = plaintext[p : p + 32]
+
+    return {
+        "object": plaintext[idx:obj_end],
+        "public_key": pub_key,
+        "session_key_id": session_key_id,
+        "salt_serialized": salt_serialized,
+        "key_length": key_length,
+        "hash_name": hash_name,
+        "count": count,
+    }
 
 
 def derive_session_from_handshake(
@@ -655,43 +1091,79 @@ def derive_session_from_handshake(
 
     Returns (key_hex, key_id_hex, source) or (None, None, reason).
     """
-    from hashlib import sha512
-
-    cl_pt = None
-    sh_pt = None
+    client_hellos: list[tuple[tuple[str, int, str, int], dict[str, object]]] = []
+    server_hellos: list[tuple[tuple[str, int, str, int], dict[str, object]]] = []
     for frame in frames:
         pt = decrypt_one(frame, bootstrap_key)
         if pt is None or not looks_like_plaintext(pt):
             continue
         klass = packet_class(pt)
-        if klass == "ClientHelloPacket" and cl_pt is None:
-            cl_pt = pt
-        elif klass == "ServerHelloPacket" and sh_pt is None:
-            sh_pt = pt
-        if cl_pt and sh_pt:
-            break
+        if klass not in ("ClientHelloPacket", "ServerHelloPacket"):
+            continue
+        mat = _parse_fars_dhe_material(pt)
+        if not mat:
+            continue
+        tp = frame.transport
+        flow = (tp.src, tp.sport, tp.dst, tp.dport)
+        if klass == "ClientHelloPacket":
+            client_hellos.append((flow, mat))
+        else:
+            server_hellos.append((flow, mat))
 
-    if not cl_pt or not sh_pt:
-        return None, None, "ClientHello or ServerHello not found in bootstrap frames"
+    if not client_hellos or not server_hellos:
+        return None, None, "ClientHello or ServerHello with X25519 objects not found in bootstrap frames"
 
-    cl_pub = _parse_fars_dhe_key(cl_pt)
-    sh_pub = _parse_fars_dhe_key(sh_pt)
+    pairs: list[tuple[dict[str, object], dict[str, object]]] = []
+    for cl_flow, cl_mat in client_hellos:
+        rev_flow = (cl_flow[2], cl_flow[3], cl_flow[0], cl_flow[1])
+        for sh_flow, sh_mat in server_hellos:
+            if sh_flow != rev_flow:
+                continue
+            if cl_mat["session_key_id"] and sh_mat["session_key_id"] and cl_mat["session_key_id"] != sh_mat["session_key_id"]:
+                continue
+            pairs.append((cl_mat, sh_mat))
+    if not pairs:
+        for _, cl_mat in client_hellos:
+            for _, sh_mat in server_hellos:
+                if cl_mat["session_key_id"] and cl_mat["session_key_id"] == sh_mat["session_key_id"]:
+                    pairs.append((cl_mat, sh_mat))
+    if not pairs:
+        pairs.append((client_hellos[0][1], server_hellos[0][1]))
 
-    if not cl_pub or not sh_pub:
-        return None, None, "X25519 keys not found in handshake"
+    chosen_pair: tuple[dict[str, object], dict[str, object]] | None = None
+    secret: bytes | None = None
+    source = ""
 
-    # Determine shared secret
     if manual_secret:
+        chosen_pair = pairs[0]
         secret = manual_secret
         source = "manual-secret"
     elif private_key:
         try:
             priv = X25519PrivateKey.from_private_bytes(private_key)
-            secret = priv.exchange(cl_pub)
-            source = "ecdh(priv,cl_pub)"
+            my_pub = priv.public_key().public_bytes_raw()
+            for cl_mat, sh_mat in pairs:
+                cl_pub = cl_mat["public_key"]
+                sh_pub = sh_mat["public_key"]
+                assert isinstance(cl_pub, bytes) and isinstance(sh_pub, bytes)
+                if my_pub == cl_pub:
+                    peer_pub, label = sh_pub, "sh_pub"
+                elif my_pub == sh_pub:
+                    peer_pub, label = cl_pub, "cl_pub"
+                else:
+                    continue
+                chosen_pair = (cl_mat, sh_mat)
+                secret = priv.exchange(X25519PublicKey.from_public_bytes(peer_pub))
+                source = f"ecdh(priv,{label})"
+                break
+            if chosen_pair is None:
+                return None, None, "private key does not match any ClientHello or ServerHello public key"
         except Exception as e:
             return None, None, "ECDH failed: {}".format(e)
     else:
+        cl_pub = pairs[0][0]["public_key"]
+        sh_pub = pairs[0][1]["public_key"]
+        assert isinstance(cl_pub, bytes) and isinstance(sh_pub, bytes)
         return (
             None, None,
             "keys extracted (cl_pub={}... sh_pub={}...) "
@@ -699,10 +1171,24 @@ def derive_session_from_handshake(
                 cl_pub.hex()[:16], sh_pub.hex()[:16])
         )
 
-    # Derive session key via thekogans PBKDF
-    effective_salt = salt if salt else (cl_pub + sh_pub)
-    key = derive_thekogans_key(secret, effective_salt, 32, "SHA512", 1)
-    key_id = sha512(key).digest()[:32]
+    assert chosen_pair is not None and secret is not None
+    cl_mat, sh_mat = chosen_pair
+    cl_obj = cl_mat["object"]
+    sh_obj = sh_mat["object"]
+    dhe_salt = cl_mat["salt_serialized"]
+    assert isinstance(cl_obj, bytes) and isinstance(sh_obj, bytes) and isinstance(dhe_salt, bytes)
+    effective_salt = salt if salt else (dhe_salt + cl_obj + sh_obj)
+    key = derive_thekogans_key(
+        secret,
+        effective_salt,
+        int(cl_mat["key_length"]),
+        str(cl_mat["hash_name"]),
+        int(cl_mat["count"]),
+    )
+    key_id = sh_mat["session_key_id"] or cl_mat["session_key_id"]
+    assert isinstance(key_id, bytes)
+    if len(key_id) != 32:
+        return None, None, "negotiated sessionKeyId not found in DHEParams"
 
     return key.hex(), key_id.hex(), source
 
@@ -762,6 +1248,8 @@ def cmd_decrypt(args: argparse.Namespace) -> int:
             print("auto-derived session key: keyId={}... source={}".format(key_id_hex[:16], source), file=sys.stderr)
             candidates.append(CandidateKey(key_id_hex, key_hex, source))
             verified = verify_candidates(candidates, frames)
+        elif priv_bytes or secret_bytes:
+            print(f"auto-derive failed: {source}", file=sys.stderr)
 
     # Keep manually supplied keys even if only later frames prove useful.
     candidates = dedupe_candidates(verified + candidates)
@@ -814,7 +1302,10 @@ def build_parser() -> argparse.ArgumentParser:
     decrypt.add_argument("--outdir", type=Path, default=Path("decrypted"))
     decrypt.add_argument("--private-key", help="X25519 private key hex for session key derivation")
     decrypt.add_argument("--manual-secret", help="pre-computed X25519 shared secret hex")
-    decrypt.add_argument("--salt", help="PBKDF salt hex (default: cl_pub+sh_pub)")
+    decrypt.add_argument(
+        "--salt",
+        help="KDF salt hex (default: serialized DHE salt vector + client/server X25519 objects)",
+    )
     decrypt.set_defaults(func=cmd_decrypt)
 
     derive = sub.add_parser("derive", help="derive thekogans PBKDF-style session key")

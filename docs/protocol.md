@@ -1,171 +1,80 @@
-# Marconi Protocol Reference
+# Marconi Protocol Walkthrough
 
-## Overview
+End-to-end overview of how Logitech Flow (`logitech::marconi`) discovers peers, establishes encrypted tunnels, synchronizes device settings, switches hosts, and transfers clipboards. For exact byte layouts see [packet-reference.md](packet-reference.md).
 
-Logitech Flow uses a proprietary protocol internally called "Marconi" (C++ namespace `logitech::marconi`). It's a two-layer system:
+## 1. Device identity and channel namespaces
 
-1. **Discovery** (UDP) — host presence, peer discovery, pairing search
-2. **Tunnel** (TCP) — encrypted Flow traffic: mouse, keyboard, clipboard, settings
+Flow identifies a shared physical mouse (and optional linked keyboard) across computers with an **8-byte device identity**:
 
-All tunnel traffic is AES-256-GCM encrypted, using a bootstrap key for handshake and per-session keys derived via X25519 ECDH.
+- **`deviceId` (`u32be`):** Logitech Options+ internal device/model identifier.
+- **`serialNumber` (`u32be`):** The hardware's 4-byte unit serial number (from HID++ device info / Bolt or Unifying unique ID).
 
-## Ports
+Both peers must advertise the **same** `(deviceId, serialNumber)` for a mouse to be recognized as the same Flow device. Because a single TCP tunnel between two computers can multiplex traffic for one or more Flow devices, every `DeviceDataPacket`, `ClientDeviceConnectPacket`, `ServerDeviceConnectPacket`, and `SettingsPacket` carries that 8-byte `deviceIdentity` (and `SettingsPacket` carries an analogous 8-byte `keyboardId` + `keyboardSerialNumber` for a linked keyboard).
 
-| Port  | Proto | Purpose                                |
-| ----- | ----- | -------------------------------------- |
-| 59869 | TCP   | Encrypted Flow tunnel (Marconi frames) |
-| 59870 | UDP   | Broadcast discovery & pairing search   |
-| 59871 | UDP   | Directed discovery pings               |
+Keep the three channel namespaces distinct:
+- **UI Easy-Switch labels:** 1-based (`1, 2, 3`).
+- **Wire Flow channels:** 0-based (`0, 1, 2`).
+- **Linked keyboard channels (`keyboardChannel`):** 0-based (`0, 1, 2`), independent of the mouse's Flow channel, passed verbatim to HID++ `0x1814` without subtracting 1. `0` is valid; `0xffffffff` means unset.
 
-## Discovery Protocol (UDP 59870-59871)
+## 2. Transports, UDP discovery, and TCP role election
 
-Discovery packets are encrypted with the bootstrap key (AES-256-GCM) and contain FARS-serialized payloads after decryption. Broadcasts go to `255.255.255.255:59870` or the subnet broadcast.
+| Port | Transport | Purpose |
+| --- | --- | --- |
+| `59870` | UDP | Broadcast discovery/search and unicast replies |
+| `59871` | UDP | Directed discovery/ping |
+| `59869` | TCP | Encrypted Flow tunnel |
 
-### Packet Types
+Discovery packets are encrypted with the per-device master key derived from `(deviceId, serialNumber, HID++ 0x0021 random, password)` (see [crypto.md](crypto.md#per-device-master-key-bootstrap-key)):
+- `InitiateDiscoveryPacket` (v1): `deviceId`, `serialNumber`, `channel`, `force`.
+  - Explicit user discovery (`DeviceEndpoint::on_discover`) sets `force = 1`.
+  - Background reconnect (`Watchdog`) sets `force = 0` with exponential backoff (15 s test / 20 s interval, doubling up to 3,600 s).
+- `BeaconPacket` (v2): same fields plus `hostName`, `force`, and `pingPort` (`59870` on broadcast beacons, `59871` on directed beacons). Periodic presence beacons run roughly every 30 s.
+- `PingPacket` (v2): same fields plus `hostName`, `force`, and `connectPort` (`59869`).
 
-| Packet                    | Direction | Purpose                                        |
-| ------------------------- | --------- | ---------------------------------------------- |
-| `InitiateDiscoveryPacket` | Broadcast | "I'm searching for peers" — triggers responses |
-| `BeaconPacket`            | Broadcast | Periodic presence announcement with peer list  |
-| `PingPacket`              | Unicast   | "Are you there?" directed at a known host      |
+**Reply filtering and TCP role election** (`BroadcastDiscovery` / `NodeStoreDiscovery`):
+1. A host answers a `BeaconPacket` with a unicast `PingPacket` only if `beacon.channel != localChannel` and (`beacon.force == 1` or `beacon.hostName == knownPeerHost(beacon.channel)`).
+2. A host accepts a `PingPacket` only if `ping.hostName == knownPeerHost(ping.channel)` or `ping.force == 1` (updating its stored peer mapping on `force == 1`).
+3. **TCP role election:** comparing the peer's channel against the local channel:
+   - If **`localChannel < ping.channel`**, this host initiates the outbound TCP connection (`ConnectionMgr::InitiateConnection`) and becomes the TCP client (`ClientHello`).
+   - If **`localChannel >= ping.channel`**, this host waits for the lower-channel peer to connect and acts as the TCP server (`ServerHello`).
 
-### Discovery Flow
+Filter self-origin UDP packets, sanitize advertised hostnames, and support both TCP client and server roles.
 
-Common successful pairing-search choreography observed in captures:
+## 3. Framing, encryption, and containers
 
-```
-Searching host sends:    InitiateDiscoveryPacket → 192.168.1.255:59870
-Searching host sends:    BeaconPacket            → 192.168.1.255:59870
-Other hosts respond:     PingPacket             → searching_host:59870
-Other hosts respond:     BeaconPacket           → searching_host:59871
-Searching host replies:  PingPacket             → other_host:59871
-```
+Every UDP datagram and TCP frame uses the Marconi envelope (`totalFrameSize = 36 + frameCiphertextLength`, 72 bytes overhead for AES-256-GCM with 12B IV and 16B tag):
 
-Beacon packets are sent periodically (~every 30s) to maintain presence even when no search is active.
+1. Read complete Marconi frames from the TCP byte stream.
+2. Select the per-device master key or session key by `keyId` and authenticate AES-256-GCM (no AAD).
+3. Strip the plaintext wrapper: `u8 randomLength`, `u8 flags`, `randomPad[randomLength]`, optional 24-byte session header (`GUID[16] + u64be seq` if `flags & 1`; observed Flow traffic uses `flags = 0`).
+4. Parse the FARS header: `"FARS" + SizeT(classLen) + className + u16be(version) + SizeT(payloadLen) + payload`. `SizeT` is thekogans' prefix-width varint (not LEB128).
+5. For `DeviceDataPacket` and `GlobalDataPacket`, slice the serialized `Buffer` to `backing[readOffset:writeOffset]` (ignoring unused capacity slack — ordinary `DeviceDataPacket` frames carry 84 uninitialized `malloc` slack bytes past `writeOffset`).
+6. Both `GlobalDataPacket` and `DeviceDataPacket` split payloads exceeding **`0x200000` (2 MiB)** minus header overhead into `1..fragmentCount` fragments. On receive, each tunnel keeps a single reassembly buffer: `fragmentNumber == 1` allocates `0x200000 * fragmentCount` (discarding any incomplete prior transfer), subsequent fragments append in TCP order, and the inner payload dispatches when `fragmentNumber == fragmentCount`. There is no per-fragment NACK or retry beyond TCP.
+7. Decrypt `DeviceDataPacket` inner frames with the **per-device master key** (even after session promotion); `GlobalDataPacket` inner payloads are plaintext FARS objects.
 
-No distinct `PingReplyPacket` was needed to explain observed captures; replies reuse `PingPacket` and directed `BeaconPacket` traffic.
+Keep TCP segments, Marconi frames, `GlobalData`/`DeviceData` fragments, and clipboard file ranges as separate layers.
 
-**Critical finding:** Logi Options+ on Windows opens TCP only to peers discovered during an _active search_ (`InitiateDiscoveryPacket`), not to peers seen in passive beacons. A peer must send `InitiateDiscoveryPacket` to trigger Windows to connect.
+## 4. Handshake, settings, and heartbeat timeouts
 
-**Response pattern:** In successful pairing-search flows, discovery responses must match the official choreography: broadcast `BeaconPacket` on UDP 59870, unicast `PingPacket` back to the searching host on UDP 59870, and answer directed discovery on UDP 59871 with directed traffic on UDP 59871.
+1. **Key exchange (per-device master key):** `ClientHelloPacket` → `ServerHelloPacket` → `PromoteConnectionPacket` (no server ACK; both sides immediately switch outer TCP frames to the derived X25519 + SHA-512 session key; `KeyExchange::Params` signatures are always empty; see [crypto.md](crypto.md)).
+2. **Device attach (session outer / master-key inner):** `DeviceData(ClientDeviceConnectPacket)` → `DeviceData(ServerDeviceConnectPacket)` per Flow device, exchanging `deviceIdentity`, Flow `channel`, and `hostName`.
+3. **Settings negotiation (session outer / master-key inner):** Immediately upon `OnDevicePeerHandshakeCompleted`, **both** peers transmit their current `DeviceData(SettingsPacket)` (3 peer rows, 6 layouts, 6 flags, keyboard identity, revision counter). Incoming packets with `revision < localRevision` are rejected; `revision >= localRevision` overwrites local state. See [settings-and-reconciliation.md](settings-and-reconciliation.md).
+4. **Symmetric heartbeats and idle timeouts (`ConnectionMgr`):** A periodic **`5 s`** alarm checks every tunnel:
+   - **Pending (unpromoted) TCP tunnels:** shut down if `now > lastReceivedPacketTime + 25` (`25 s` handshake timeout).
+   - **Promoted tunnels (`state == 4`), send:** both TCP client and server send `HeartbeatPacket(lastReceivedPacketTime, _time64())` when `now > lastSentPacketTime + 10` (`> 10 s` since last outbound packet; sampled every `5 s`, yielding `~15 s` cadence when idle).
+   - **Promoted tunnels, receive timeout:** shut down if `now > lastReceivedPacketTime + 20` (`2 × 10 s` since last inbound packet; sampled every `5 s`, triggering at `21–25 s`).
+   - **Clock skew:** received `HeartbeatPacket` timestamp fields are logged only and never compared against the local clock.
 
-## Marconi Frame Format (TCP 59869)
+## 5. Host switching and clipboard
 
-Every frame on the TCP tunnel:
+- **Host switching:** Source sends `DeviceData(InitiateFlowPacket(edge, pos))` where `edge` is the source exited edge (`0=Left, 1=Right, 2=Top, 3=Bottom`) → destination replies `DeviceData(SetCurrentHostPacket)` → source switches mouse via HID++ `0x1814` first, then linked keyboard if `keyboardLink` is on and `keyboardChannel != 0xffffffff`. Ownership is announced separately via `GlobalData(SetOwnerPacket)`. See [host-switching.md](host-switching.md).
+- **Clipboard:** Runs over `GlobalDataPacket` (plaintext inner FARS, zlib-deflated `Buffer`s for all formats, ranged `GetFileData` reads up to 8 MiB). See [clipboard.md](clipboard.md).
 
-```
-Offset  Size  Field
-0       32    keyId (32-byte key identifier carried in the frame header)
-32      4     frameCiphertextLength (length of the following ciphertext block, big-endian)
-36      2     ivLen (always 12)
-38      4     ciphertextLen (big-endian)
-42      2     macLen (always 16)
-44      12    nonce (12-byte AES-GCM IV)
-56      N     ciphertext
-56+N    16    GCM authentication tag
-```
+## 6. Peer implementation checklist
 
-Total overhead: 72 bytes per frame (header + tag).
-
-### keyId
-
-The `keyId` is the 32-byte key identifier carried on the wire to select the correct decrypting key:
-
-- Bootstrap frames use keyId: `10512c128c6053cea372259d74b8438e60e88d25e5ab463fed92bacde551f394`
-- Session frames use the negotiated session keyId carried in the handshake `DHEParams`
-
-## Handshake Sequence
-
-```
-Initiator                         Server (peer)
-  |                                   |
-  |── ClientHelloPacket ─────────────>|  (bootstrap-encrypted)
-  |                                   |  Contains: X25519 public key, cipher suite
-  |                                   |
-  |<── ServerHelloPacket ─────────────|  (bootstrap-encrypted)
-  |                                   |  Contains: X25519 public key, session keyId
-  |                                   |
-  |── PromoteConnectionPacket ───────>|  (bootstrap-encrypted)
-  |                                   |  Confirms session key established
-  |                                   |
-  |══ All subsequent frames use ══════|  (session-key encrypted)
-  |   session key                     |
-  |                                   |
-  |── ClientDeviceConnectPacket ─────>|  "I'm device X, here are my capabilities"
-  |<── ServerDeviceConnectPacket ─────|  "I'm device Y, here are mine"
-  |                                   |
-  |── SettingsPacket ────────────────>|  "These are my Flow settings and peers"
-  |<── SettingsPacket ────────────────|  "These are mine"
-  |                                   |
-  |── GlobalData(SetOwnerPacket) ────>|  "I'm the owner"
-  |<── HeartbeatPacket ───────────────|  Keepalive
-  |── HeartbeatPacket ───────────────>|
-```
-
-### Pairing search nuances
-
-When the receiver-side host starts the pairing search, it first answers Settings with the peer row unknown (`keyboardChannel = ffffffff`), then sends a corrected Settings packet. The initiator must be prepared for same-counter replies and a follow-up correction.
-
-### After pairing
-
-After Settings/SetOwner exchange, the tunnel enters steady state:
-
-- `HeartbeatPacket` every ~15 seconds (echo-only for client-initiated sessions)
-- `DeviceDataPacket` for mouse/keyboard/clipboard
-- `SetCurrentHostPacket` when mouse moves between hosts
-- `InitiateFlowPacket` to trigger a host switch
-
-### Session Constraints
-
-- The peer's `GlobalData(SetOwnerPacket)` is a confirmation step, not a request. Replying to it causes disconnects.
-- Some outbound sessions receive a second `SettingsPacket` after the initial exchange. Answer it once, keep the same counter relationship, and avoid response bursts.
-- Reusing a just-sent outbound Settings counter wedges the session. After replying with `counter+1`, local state must advance to that new counter.
-- Logi Options+ on Windows is sensitive to repeated responses. Multiple `SettingsPacket`, `SetCurrentHostPacket`, or `SetOwnerPacket` replies in a burst can disconnect or crash the peer.
-
-## FARS Packet Classes
-
-FARS (Flow Application Remote Serialization) is thekogans' custom serialization format, providing a class-based packet dispatch system. Each packet has a type identifier and a counter for ordering.
-
-| Packet Class                | Counter | Contents                                                              |
-| --------------------------- | ------- | --------------------------------------------------------------------- |
-| `ClientHelloPacket`         | —       | DHEParams, X25519 public key, hostname, cipher suite                  |
-| `ServerHelloPacket`         | —       | DHEParams, X25519 public key, session keyId                           |
-| `PromoteConnectionPacket`   | —       | Confirmation, session keyId                                           |
-| `ClientDeviceConnectPacket` | ✓       | Device info, capabilities                                             |
-| `ServerDeviceConnectPacket` | ✓       | Device info, capabilities                                             |
-| `DeviceDataPacket`          | —       | Mouse HID reports, keyboard HID reports, clipboard, or nested packets (counters are in nested packets) |
-| `GlobalDataPacket`          | ✓       | Wraps SetOwnerPacket, role negotiation                                |
-| `HeartbeatPacket`           | ✓       | Keepalive ping                                                        |
-| `SettingsPacket`            | ✓       | Flow preferences, peer list, keyboard-link state                      |
-| `SetCurrentHostPacket`      | ✓       | Mouse has moved to this host (payload = Flow channel)                 |
-| `SetOwnerPacket`            | ✓       | This host is the active Flow owner                                    |
-| `InitiateFlowPacket`        | ✓       | Request mouse/keyboard flow switch                                    |
-
-## SettingsPacket Layout
-
-**See [packet-reference.md](packet-reference.md) section 6.2 for the complete `SettingsPacket` structural specification, including the variable-length state blob, host rows, and 84-byte outer tail.**
-
-Operationally important constraints:
-
-- Steady-state paired rows use 1-based Flow channels, not zero-based indices.
-- `keyboardChannel = ffffffff` is the no-keyboard / placeholder value. Linked hosts use their actual Flow channel there.
-- Pairing/search responses can include compact placeholder rows before full peer rows.
-- The 84-byte outer tail carried alongside Settings in `DeviceDataPacket` is host/context-specific and must match peer expectations.
-
-## DeviceDataPacket Action Payloads
-
-**See [packet-reference.md](packet-reference.md) section 7 for action payload formats (clipboard, mouse & keyboard).**
-
-## Heartbeat Behavior
-- **Client-initiated sessions:** Stay _passive_ — only echo peer heartbeats. Proactive heartbeats from a client cause Windows to TCP FIN.
-- Heartbeat echo delay >10s causes Windows disconnection. Keep HID switching off the TCP event loop.
-
-## Host Switching
-
-- `SetCurrentHostPacket` carries the Flow channel itself (`00000001`, `00000002`, `00000003`), not a zero-based host index.
-- The active local Flow channel follows the device's current Easy-Switch / host slot. Treat it as device state, not something inferred from peer advertisements.
-- Keep HID switching asynchronous and off the TCP event loop; synchronous host switching delays heartbeat echoes enough to make Windows disconnect.
-
----
-
-_For the most detailed packet-level reference, see [docs/packet-reference.md](docs/packet-reference.md)._
+- Derive the per-device master key from `(deviceId, serialNumber, HID++ 0x0021 random, password)` and randomize `ClientHello` `sessionKeyId` per connection, verifying `ServerHello` echoes the same non-zero, non-master `sessionKeyId` before promoting.
+- Track transport connectivity, pairing confirmation, Settings revision, and Flow ownership separately.
+- Always serialize all 3 full Settings rows; treat empty `hostName` as a vacant slot regardless of `keyboardChannel`.
+- Send symmetric periodic heartbeats from both TCP client and server roles (`> 10 s` send idle / `> 20 s` receive timeout); do not blindly echo `SetOwner` or emit unbounded `Settings` bursts.
+- Serve repeated `GetFormatData` requests for the same `clipboardId` (Windows OLE installation commonly fetches formats multiple times before paste).
+- Keep HID++ switching, file I/O, and desktop clipboard calls off the TCP read loop.

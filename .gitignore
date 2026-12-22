@@ -1,4 +1,4 @@
-# Capture artifacts (contain real IPs/hostnames)
+artifacts/
 captures/
 decrypted/
 dumps/
@@ -6,6 +6,11 @@ key_logs/
 archive/
 backups/
 third_party_src/
+*.pcap
+*.pcapng
+*.dmp
+flow_keys.log
+session_keys.json
 
 # Python cache
 __pycache__/

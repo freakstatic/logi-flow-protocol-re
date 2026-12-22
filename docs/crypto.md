@@ -1,151 +1,143 @@
-# Marconi Protocol — Cryptography
+# Marconi Cryptography
 
-This document describes the Logitech Flow host-to-host LAN cryptography used by the Marconi protocol. The separate peripheral/AppBroker protocol is documented in [appbroker-crypto-re.md](appbroker-crypto-re.md).
+LAN encryption and key exchange for Flow (`logioptionsplus_agent.exe` 2.9.994631 & 3.0.1033036).
 
-## Key Hierarchy
+## Cipher suite
 
-```
-Bootstrap Key (hardcoded in logioptionsplus_agent.exe)
-  │
-  └─ encrypts handshake frames:
-       ClientHelloPacket, ServerHelloPacket, PromoteConnectionPacket
-       │
-       └─ X25519 ECDH key exchange inside bootstrap channel
-            │
-            └─ Session Key (AES-256-GCM)
-                 │
-                 └─ encrypts all subsequent frames:
-                      DeviceData, GlobalData, Heartbeat, Settings, etc.
-```
+| Component | Value |
+| --- | --- |
+| Cipher | AES-256-GCM (32-byte key, 12-byte IV, 16-byte tag, no AAD) |
+| Key exchange | X25519 (32-byte private/public keys and shared secret; all-zero secret rejected) |
+| KDF | `thekogans::crypto::SymmetricKey::FromSecretAndSalt` (PBKDF1-style digest loop) |
+| Key identifier | 32-byte metadata in `DHEParams` and Marconi frame headers |
+| Suite name | `ECDHE_ECDSA_AES-256-GCM_SHA2-512` (32 bytes; `SizeT(32)` = `0x41`, ASCII `'A'`) |
 
-## Cipher Suite
+## Key scopes
 
-| Component          | Algorithm                                                                        |
-| ------------------ | -------------------------------------------------------------------------------- |
-| Encryption         | AES-256-GCM                                                                      |
-| Key Exchange       | X25519 ECDH                                                                      |
-| KDF                | PBKDF1-style SHA2-512 (count=1) via `thekogans::SymmetricKey::FromSecretAndSalt` |
-| Key Identification | 32-byte key identifier carried in `DHEParams` and frame headers                  |
-| Authentication     | GCM tag (16 bytes)                                                               |
+| Traffic | Key |
+| --- | --- |
+| UDP discovery (`59870`/`59871`) | Per-device master key (bootstrap) |
+| `ClientHello`, `ServerHello`, `PromoteConnection` | Per-device master key (bootstrap) |
+| Post-`PromoteConnection` outer TCP frames (`DeviceData`, `GlobalData`, `Heartbeat`) | Negotiated session key |
+| Inner Marconi frame inside `DeviceDataPacket` | Per-device master key (bootstrap) |
+| Inner FARS object inside `GlobalDataPacket` | Plaintext (protected by outer session AES-GCM) |
 
-## Bootstrap Key
+## Per-device master key (bootstrap key)
 
-The bootstrap key is hardcoded in `logioptionsplus_agent.exe`. It's a raw AES-256 key, not derived from any input.
+The bootstrap key is **not** a global hardcoded constant; `marconi::Device` derives it deterministically per physical Flow mouse from its identity and hardware secret:
 
-```
-Bootstrap key:  1316ee2215da62321e1e7257104dc24fd6a865e90eca357aa663c66f93da7182
-Bootstrap keyId: 10512c128c6053cea372259d74b8438e60e88d25e5ab463fed92bacde551f394
-```
+1. **Key identifier (`keyId`, 32 bytes):**
+   ```text
+   keyId = SHA-256("Master device key for: <deviceId>:<serialNumber>.")
+   ```
+   where `<deviceId>` and `<serialNumber>` are unsigned decimal integers.
 
-This key decrypts:
+2. **Secret inputs (read over HID++ 2.0):**
+   - **HID++ `0x0003` (`DEVICE_FW_INFO`, function `0` `getDeviceInfo`):**
+     - `serialNumber` (`u32be`): 4-byte `unitId` at response payload bytes `1..4` (report bytes `5..8`).
+     - `deviceId` (`u32be`): `(transportBitmask << 16) | modelId[0..1]` at response payload bytes `5..8` (report bytes `9..12`).
+   - **HID++ `0x0021` (`Feature0021CryptoIdentifier::GetIdentifier`):**
+     - `random`: 32-byte hardware unique ID read in two 16-byte calls (function `0` → bytes `0..15`, function `1` → bytes `16..31`), encoded as a 64-character lowercase ASCII hex string (`0123456789abcdef`), or `""` if the device does not expose `0x0021`. Cached as the `random` attribute in `<deviceId>_<serialNumber>.xml`.
+   - `password`: optional password string, cleared to `""` by default (`password` attribute in `<deviceId>_<serialNumber>.xml`).
 
-- `ClientHelloPacket` — contains initiator X25519 public key, hostname, cipher suite
-- `ServerHelloPacket` — contains server X25519 public key, session keyId
-- `PromoteConnectionPacket` — confirmation of session key
-- Inner frames of `DeviceDataPacket` (e.g., nested `SettingsPacket` during pairing before session key is established)
+3. **Serialized secret buffer (big-endian / network byte order):**
+   ```text
+   secret = u32be(deviceId)
+            || u32be(serialNumber)
+            || serialize(Buffer(random,   endianness=LittleEndian(1), allocator="DefaultAllocator"))
+            || serialize(Buffer(password, endianness=LittleEndian(1), allocator="DefaultAllocator"))
+   ```
+   where each `Buffer` serializes as:
+   ```text
+   u8(endianness) || SizeT(length) || SizeT(readOffset=0) || SizeT(writeOffset=length)
+   || S("DefaultAllocator") || data[length]
+   ```
 
-The bootstrap key was found by extracting all 32-byte strings from the binary and testing each as an AES-256-GCM key against captured ClientHello frames.
+4. **AES-256 key derivation (`SHA-256`, `count=1`, `salt=empty`, `keyLength=32`):**
+   ```text
+   masterKey = SymmetricKey::FromSecretAndSalt(secret, salt="", keyLength=32, SHA-256, count=1)
+             = SHA-256(secret)
+   ```
 
-## Session Key Derivation
+### Verified test vector (MX Master 3: `deviceId = 438307`, `serialNumber = 1279751315`)
 
-### ECDH Exchange
-
-Both sides generate ephemeral X25519 keypairs:
-
-```
-Initiator:
-  private_key_A → public_key_A (sent in ClientHelloPacket.DHEParams)
-
-Server:
-  private_key_B → public_key_B (sent in ServerHelloPacket.DHEParams)
-
-Shared secret = X25519(private_key_A, public_key_B)
-              = X25519(private_key_B, public_key_A)
-```
-
-### FromSecretAndSalt
-
-The shared secret (32 bytes) and a serialized salt block feed into `thekogans::crypto::SymmetricKey::FromSecretAndSalt`:
-
-```
-Input:  shared_secret (32 bytes) + salt = 0x01 || clientSerializedObject || serverSerializedObject
-KDF:    PBKDF1-style SHA2-512 loop, count=1
-Output: AES-256 session key (32 bytes), associated on the wire with the negotiated session keyId
+```text
+keyId = SHA-256("Master device key for: 438307:1279751315.")
+      = 10512c128c6053cea372259d74b8438e60e88d25e5ab463fed92bacde551f394
+key   = 1316ee2215da62321e1e7257104dc24fd6a865e90eca357aa663c66f93da7182
 ```
 
-In current captures that serialized salt block is 189 bytes long.
+## `DHEParams` and `X25519AsymmetricKey`
 
-Function signature (observed via CDB):
+`ClientHelloPacket` and `ServerHelloPacket` embed a `thekogans::crypto::DHEKeyExchange::DHEParams` FARS object containing inherited `KeyExchange::Params` fields followed by DHE fields:
 
-```
-RCX = output buffer
-RDX = shared secret (32 bytes)
-R8  = secret length (0x20)
-R9  = salt buffer pointer
-[RSP+0x28] = salt length (0xBD / 189 bytes in captured v31 sessions)
-[RSP+0x30] = output key length (0x20)
-[RSP+0x40] = count (1)
-[RSP+0x48] = DHEParams.keyId
-```
+```text
+KeyExchange::Params:
+  ID[32]        id
+  vector<byte>  signature                   # always empty (0x01) in Options+ Flow
+  ID[32]        signatureKeyId              # always all-0xff in Options+ Flow
+  S(str)        signatureMessageDigestName  # always empty (0x01) in Options+ Flow
 
-## Binary Analysis Details
-
-### Key Functions in logioptionsplus_agent.exe
-
-| Function                    | RVA         | Purpose                                   |
-| --------------------------- | ----------- | ----------------------------------------- |
-| `DeriveSharedSymmetricKey`  | `0x19b6ae0` | Entry point for ECDH → AES key derivation |
-| `FromSecretAndSalt`         | `0x1989760` | PBKDF1-SHA512 KDF (called internally)     |
-| `EVP_aes_256_gcm` (OpenSSL) | runtime     | AES-256-GCM encrypt/decrypt               |
-
-### Source File Strings
-
-```
-C:\builds\kiros\kiros\thekogans\crypto\src\SymmetricKey.cpp
-Build date: Mar 20 2026 22:13:20
-Class: thekogans::crypto::SymmetricKey::FromSecretAndSalt
-Namespace: logitech::marconi
+DHEParams:
+  FARS          params                      # X25519Params (v1)
+  vector<byte>  salt                        # SizeT(0) = 0x01 when empty
+  SizeT         keyLength                   # 32 (0x41)
+  S(str)        messageDigestName           # "SHA2-512"
+  SizeT         count                       # 1 (0x03)
+  ID[32]        keyId                       # negotiated sessionKeyId
+  S(str)        keyName                     # empty (0x01)
+  S(str)        keyDescription              # empty (0x01)
+  FARS          publicKey                   # X25519AsymmetricKey (v1)
 ```
 
-The thekogans libraries are open-source C++ projects by Boris Kogan (https://github.com/thekogans). Logitech statically links them in logioptionsplus_agent.exe.
+Options+ Flow never populates or verifies `KeyExchange::Params` signatures: `Tunnel` passes `privateKey = nullptr` and empty signature strings when constructing both `ClientHello` and `ServerHello`.
 
-## Key Extraction Methods
+Each serialized `X25519AsymmetricKey` (v1) object is:
 
-### Method 1: CDB Breakpoint Trap (preferred)
+```text
+"FARS" + SizeT(19) [0x27, ASCII "'"] + "X25519AsymmetricKey"
++ u16be(1) + SizeT(objectSize)
++ objectId[32] + S(name) + S(description) + bool isPrivate (0x00) + publicKey[32]
+```
 
-The cleanest path — trap `DeriveSharedSymmetricKey` before/during handshake:
+When `keyName` and `keyDescription` in `DHEParams` are both empty (`0x01`, `0x01`), the 32-byte `sessionKeyId` precedes the `"FARS" + 0x27 + "X25519AsymmetricKey"` header by `32 + 1 + 1 = 34` bytes.
 
-1. Start `dumpcap` capturing Flow traffic
-2. Attach CDB to `logioptionsplus_agent.exe` with breakpoints at `+0x19b6ae0`
-3. Trigger pairing/reconnect in Logi Options+
-4. CDB hits breakpoint → log RDX (shared secret), R9 (salt), stack params
-5. Stop capture, parse `flow_keys.log`
-6. Derive session key offline via `flow_crypto.py derive`
+## Session key derivation
 
-**Success rate:** ~50%. CDB can crash the agent or miss the window due to timing.
+Both endpoints derive the X25519 shared secret:
 
-### Method 2: Post-Pairing Memory Dump (fallback)
+```text
+sharedSecret = X25519(clientPrivate, serverPublic)
+             = X25519(serverPrivate, clientPublic)
+```
 
-When CDB fails or wasn't available during pairing:
+Salt is always serialized in **initiator-then-responder** order:
 
-1. Take a full process dump: `rundll32.exe comsvcs.dll, MiniDump <PID>`
-2. Scan the dump for 32-byte strings matching keyIds seen in the pcap
-3. Test each candidate as an AES key against captured ciphertext
-4. Use `flow_crypto.py extract-keys` to automate scanning
+```text
+serializedSalt = serialize(DHEParams.salt vector)
+                 || serialize(complete client X25519AsymmetricKey object)
+                 || serialize(complete server X25519AsymmetricKey object)
+```
 
-**Success rate:** Dependent on keyId still being in memory. Works for settled Windows-to-Windows sessions if dumped immediately after the stable tunnel is established. Key rotation during reconnect can invalidate the dump.
+When `DHEParams.salt`, `name`, and `description` are empty, `serialize(salt)` is `0x01` and each key object is 94 bytes, giving a 189-byte combined salt.
 
-### Method 3: Offline ECDH (theoretical)
+For the session KDF (`SHA2-512`, `count=1`, `keyLength=32`), `SymmetricKey::FromSecretAndSalt` reduces to:
 
-If both private keys can be extracted from process memory, compute ECDH manually. More invasive than the other methods and requires two successful extractions.
+```text
+sessionKey = SHA512(sharedSecret || serializedSalt)[0:32]
+```
 
-## Key Rotation
+General `thekogans::crypto::SymmetricKey::FromSecretAndSalt` (PBKDF1-style digest loop, not HKDF/PBKDF2):
 
-- Keys rotate on each new pairing or reconnect
-- `DHEParams.keyId` changes with each session
-- Active sessions can rotate during reconnection (observed during memory dump windows)
-- A pcap and a memory dump must be from the same session for `extract-keys` to work
+```text
+for each output block:
+  D = H(previousBlock || secret || salt)   # omit previousBlock on first block
+  repeat (count - 1) times: D = H(D)
+  append needed bytes from D
+```
 
----
+## Key IDs and offline decryption
 
-_See [tools/README.md](tools/README.md) for usage of `flow_crypto.py` and related tools._
+`sessionKeyId` is negotiated metadata in `DHEParams`, **not** a hash of `sessionKey`. Initiators randomize `sessionKeyId` per connection and verify `ServerHello` echoes the same non-zero, non-bootstrap `sessionKeyId` before promoting.
+
+For offline decryption, one endpoint's X25519 private key plus both Hello packets is sufficient; see [tools/README.md](../tools/README.md).

@@ -28,8 +28,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 
-SCRIPT_VERSION = "2026-05-19.3-direct-rundll32"
-DEFAULT_PATTERNS = ["logioptionsplus_agent", "logioptionsplus"]
+SCRIPT_VERSION = "2026-12-22.1-direct-rundll32"
+DEFAULT_PATTERNS = ["logioptionsplus_agent"]
 AUXILIARY_PROCESS_NAMES = {"logioptionsplus_appbroker", "logioptionsplus_updater"}
 
 
@@ -147,10 +147,10 @@ def dump_process(args: argparse.Namespace) -> int:
     session = args.name or f"flow_win_dump_{stamp()}"
     dumps_root = resolve_root_path(args.dumps_dir, "dumps")
     out_dir = dumps_root / session
-    out_dir.mkdir(parents=True, exist_ok=True)
-
     dump_path = out_dir / f"{session}.{target_pid}.dmp"
     metadata_path = out_dir / "dump_metadata.json"
+    if " " in str(dump_path):
+        print(f"warning: comsvcs.dll MiniDump splits arguments on spaces; use a space-free --dumps-dir instead of {dump_path}", file=sys.stderr)
     windir = os.environ.get("WINDIR", r"C:\Windows")
     rundll32 = str(Path(windir) / "System32" / "rundll32.exe")
     comsvcs = str(Path(windir) / "System32" / "comsvcs.dll")
@@ -163,6 +163,15 @@ def dump_process(args: argparse.Namespace) -> int:
         "full",
     ]
 
+    print(f"target pid={target_pid} process={process_info.get('processName')}")
+    print(f"writing {dump_path}")
+    print("warning: MiniDumpWriteDump can briefly pause the target process")
+
+    if args.dry_run:
+        print(f"would run: {' '.join(command)}")
+        return 0
+
+    out_dir.mkdir(parents=True, exist_ok=True)
     metadata: dict[str, object] = {
         "session": session,
         "host": os.environ.get("COMPUTERNAME", "unknown"),
@@ -174,14 +183,6 @@ def dump_process(args: argparse.Namespace) -> int:
         "command": command,
     }
     write_metadata(metadata_path, metadata)
-
-    print(f"target pid={target_pid} process={process_info.get('processName')}")
-    print(f"writing {dump_path}")
-    print("warning: MiniDumpWriteDump can briefly pause the target process")
-
-    if args.dry_run:
-        print(f"would run: {' '.join(command)}")
-        return 0
 
     completed = subprocess.run(command)
     status = completed.returncode
@@ -203,7 +204,7 @@ def main() -> int:
         "--pattern",
         action="append",
         default=[],
-        help="Process name pattern; repeatable. Default: logioptionsplus_agent, then logioptionsplus",
+        help="Process name pattern; repeatable. Default: logioptionsplus_agent",
     )
     parser.add_argument("--name", default="", help="Dump session name")
     parser.add_argument("--dumps-dir", default="", help="Dump root directory; default: dumps")
